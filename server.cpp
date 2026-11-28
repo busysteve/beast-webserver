@@ -1,0 +1,466 @@
+#include "cgi.hpp"
+
+#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
+#include <openssl/ssl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <semaphore>
+#include <sstream>
+#include <stdexcept>
+#include <syncstream>
+#include <variant>
+
+namespace net = boost::asio;
+namespace ssl = net::ssl;
+namespace beast = boost::beast;
+namespace fs = std::filesystem;
+using net::ip::tcp;
+using namespace std::chrono_literals;
+
+using Request = http::request<http::string_body>;
+using TextResponse = http::response<http::string_body>;
+using FileResponse = http::response<http::file_body>;
+using Response = std::variant<TextResponse, FileResponse>;
+using TlsStream = beast::ssl_stream<beast::tcp_stream>;
+
+struct Site {
+    fs::path root;
+    fs::path cgi;
+    std::unique_ptr<ssl::context> tls;
+};
+
+struct Config {
+    std::map<std::string, Site, std::less<>> sites;
+    std::vector<std::pair<tcp::endpoint, bool>> listeners;
+    ssl::context* default_tls = nullptr;
+    std::string default_tls_name;
+};
+
+std::string lower(std::string_view value) {
+    std::string result(value);
+    for (char& c : result)
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return result;
+}
+
+bool hostname(std::string_view name) {
+    return !name.empty() && name.size() <= 253 &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == name.npos;
+}
+
+int choose_certificate(SSL* connection, int* alert, void* data) noexcept {
+    try {
+        const auto& config = *static_cast<const Config*>(data);
+        const char* name = SSL_get_servername(connection, TLSEXT_NAMETYPE_host_name);
+        if (!name) return SSL_TLSEXT_ERR_OK;
+        auto site = config.sites.find(lower(name));
+        if (site != config.sites.end() && site->second.tls &&
+            SSL_set_SSL_CTX(connection, site->second.tls->native_handle()))
+            return SSL_TLSEXT_ERR_OK;
+        *alert = SSL_AD_UNRECOGNIZED_NAME;
+    } catch (...) {
+        *alert = SSL_AD_INTERNAL_ERROR;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+void load_config(Config& config, const fs::path& path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open " + path.string());
+    auto base = fs::absolute(path).parent_path();
+    std::string line;
+    unsigned number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        std::istringstream fields(line);
+        std::string directive;
+        if (!(fields >> directive) || directive.starts_with('#')) continue;
+        try {
+            if (directive == "http" || directive == "https") {
+                std::string address;
+                unsigned port;
+                if (!(fields >> address >> port) || port == 0 || port > 65535)
+                    throw std::runtime_error("Expected an IP address and a port");
+                config.listeners.emplace_back(tcp::endpoint(net::ip::make_address(address), port),
+                                              directive == "https");
+            } else if (directive == "site") {
+                std::string name, root, cgi, certificate, key;
+                if (!(fields >> name >> std::quoted(root) >> std::quoted(cgi)
+                             >> std::quoted(certificate) >> std::quoted(key)))
+                    throw std::runtime_error("Expected hostname, document root, CGI root, certificate and key");
+                name = lower(name);
+                if (!hostname(name)) throw std::runtime_error("Invalid hostname");
+                Site site;
+                site.root = fs::canonical(base / root);
+                if (cgi != "-") site.cgi = fs::canonical(base / cgi);
+                if (!fs::is_directory(site.root) || (!site.cgi.empty() && !fs::is_directory(site.cgi)))
+                    throw std::runtime_error("Site roots must be directories");
+                if ((certificate == "-") != (key == "-"))
+                    throw std::runtime_error("A TLS site requires both a certificate and a key");
+                if (certificate != "-") {
+                    site.tls = std::make_unique<ssl::context>(ssl::context::tls_server);
+                    auto* context = site.tls->native_handle();
+                    if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
+                        throw std::runtime_error("Could not set minimum TLS version");
+                    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
+                    SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
+                    site.tls->use_certificate_chain_file((base / certificate).string());
+                    site.tls->use_private_key_file((base / key).string(), ssl::context::pem);
+                    if (SSL_CTX_check_private_key(context) != 1)
+                        throw std::runtime_error("TLS certificate and key do not match");
+                    SSL_CTX_set_tlsext_servername_callback(context, choose_certificate);
+                    SSL_CTX_set_tlsext_servername_arg(context, &config);
+                    if (!config.default_tls) {
+                        config.default_tls = site.tls.get();
+                        config.default_tls_name = name;
+                    }
+                }
+                if (!config.sites.emplace(name, std::move(site)).second)
+                    throw std::runtime_error("Duplicate hostname");
+            } else {
+                throw std::runtime_error("Unknown directive " + directive);
+            }
+            std::string extra;
+            if (fields >> extra) throw std::runtime_error("Unexpected trailing field");
+        } catch (const std::exception& error) {
+            throw std::runtime_error(path.string() + ":" + std::to_string(number) + ": " + error.what());
+        }
+    }
+    if (config.sites.empty() || config.listeners.empty())
+        throw std::runtime_error("Configure at least one site and listener");
+    for (const auto& [endpoint, tls] : config.listeners)
+        if (tls && !config.default_tls)
+            throw std::runtime_error("HTTPS requires a site with a certificate");
+}
+
+std::string host_name(const Request& request) {
+    if (request.count(http::field::host) != 1) return {};
+    std::string_view host = request[http::field::host];
+    auto colon = host.find(':');
+    if (colon != host.npos) {
+        auto port = host.substr(colon + 1);
+        if (port.empty() || port.find_first_not_of("0123456789") != port.npos) return {};
+        host = host.substr(0, colon);
+    }
+    auto name = lower(host);
+    return hostname(name) ? name : std::string{};
+}
+
+int hex_digit(char c) {
+    constexpr std::string_view digits = "0123456789abcdefABCDEF";
+    auto index = digits.find(c);
+    if (index == digits.npos) return -1;
+    return static_cast<int>(index >= 16 ? index - 6 : index);
+}
+
+std::string decode_path(std::string_view raw) {
+    if (raw.empty() || raw.front() != '/') return {};
+    std::string path;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = raw[i];
+        if (c == '%') {
+            if (raw.size() - i < 3) return {};
+            int high = hex_digit(raw[i + 1]), low = hex_digit(raw[i + 2]);
+            if (high < 0 || low < 0) return {};
+            c = static_cast<unsigned char>(16 * high + low);
+            i += 2;
+        }
+        if (c < 32 || c == 127 || c == '\\' || c == '#') return {};
+        path += static_cast<char>(c);
+    }
+    for (const auto& part : fs::path(path))
+        if (part == "." || part == "..") return {};
+    return path;
+}
+
+bool beneath(const fs::path& root, const fs::path& candidate) {
+    auto [base, child] = std::mismatch(root.begin(), root.end(), candidate.begin(), candidate.end());
+    return base == root.end() && child != candidate.end();
+}
+
+std::string_view mime_type(const fs::path& path) {
+    static const std::map<std::string_view, std::string_view> types{
+        {".html", "text/html; charset=utf-8"}, {".css", "text/css; charset=utf-8"},
+        {".js", "text/javascript; charset=utf-8"}, {".json", "application/json"},
+        {".txt", "text/plain; charset=utf-8"}, {".svg", "image/svg+xml"},
+        {".png", "image/png"}, {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
+        {".gif", "image/gif"}, {".webp", "image/webp"}, {".ico", "image/x-icon"},
+        {".pdf", "application/pdf"}, {".wasm", "application/wasm"}
+    };
+    auto extension = lower(path.extension().string());
+    auto type = types.find(extension);
+    return type == types.end() ? "application/octet-stream" : type->second;
+}
+
+TextResponse error_response(http::status status, unsigned version) {
+    TextResponse response{status, version};
+    response.set(http::field::content_type, "text/plain; charset=utf-8");
+    response.body() = std::string(response.reason()) + "\n";
+    response.prepare_payload();
+    return response;
+}
+
+struct ConnectionInfo {
+    std::string tls_name;
+    std::string server_port;
+    std::string remote_address;
+};
+
+std::string log_field(std::string_view value) {
+    if (value.empty()) return "-";
+    constexpr std::size_t max_length = 512;
+    std::string field(value.substr(0, max_length));
+    for (char& c : field)
+        if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) >= 127)
+            c = '?';
+    if (value.size() > max_length) field += "...";
+    return field;
+}
+
+void log_response(const Request& request, const ConnectionInfo& info, unsigned status) {
+    const auto now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    const std::string_view target = request.target();
+    const auto path = target.substr(0, target.find('?'));
+    std::osyncstream(std::cerr) << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
+        << " client=" << info.remote_address
+        << " protocol=" << (info.tls_name.empty() ? "http" : "https")
+        << " host=" << std::quoted(log_field(request[http::field::host]))
+        << " method=" << std::quoted(log_field(request.method_string()))
+        << " path=" << std::quoted(log_field(path))
+        << " status=" << status << '\n';
+}
+
+Response route(const Config& config, const Request& request, const ConnectionInfo& connection) {
+    const auto error = [&](http::status status) { return error_response(status, request.version()); };
+    auto host = host_name(request);
+    if (host.empty()) return error(http::status::bad_request);
+    auto site = config.sites.find(host);
+    if (!connection.tls_name.empty() && host != connection.tls_name)
+        return error(http::status::misdirected_request);
+    if (site == config.sites.end()) return error(http::status::not_found);
+
+    std::string_view target = request.target();
+    auto query_start = target.find('?');
+    auto path = decode_path(target.substr(0, query_start));
+    if (path.empty() || target.find('#') != target.npos) return error(http::status::bad_request);
+    auto query = query_start == target.npos ? std::string{} : std::string(target.substr(query_start + 1));
+
+    const auto& [root, cgi, tls] = site->second;
+    constexpr std::string_view cgi_prefix = "/cgi-bin/";
+    if (path.starts_with(cgi_prefix) || path == "/cgi-bin") {
+        auto script = std::string_view(path).substr(std::min(path.size(), cgi_prefix.size()));
+        if (cgi.empty() || script.empty() || script.find('/') != script.npos)
+            return error(http::status::not_found);
+        std::error_code ec;
+        auto file = fs::canonical(cgi / script, ec);
+        if (ec || !beneath(cgi, file) || !fs::is_regular_file(file, ec))
+            return error(http::status::not_found);
+        return run_cgi({file, std::string(target.substr(0, query_start)), std::move(query),
+                        host, connection.server_port, connection.remote_address,
+                        !connection.tls_name.empty()}, request);
+    }
+
+    if (request.method() != http::verb::get && request.method() != http::verb::head) {
+        auto response = error(http::status::method_not_allowed);
+        response.set(http::field::allow, "GET, HEAD");
+        return response;
+    }
+
+    std::error_code ec;
+    auto relative = fs::path(path).relative_path();
+    auto candidate = root / relative;
+    if (fs::is_directory(candidate, ec)) candidate /= "index.html";
+    auto file = fs::canonical(candidate, ec);
+    if (ec || !beneath(root, file) || !fs::is_regular_file(file, ec))
+        return error(http::status::not_found);
+
+    FileResponse response{http::status::ok, request.version()};
+    beast::error_code open_error;
+    response.body().open(file.c_str(), beast::file_mode::scan, open_error);
+    if (open_error) return error(http::status::not_found);
+    response.set(http::field::content_type, mime_type(file));
+    response.content_length(response.body().size());
+    return response;
+}
+
+template<class Stream, class Body>
+net::awaitable<void> send(Stream& stream, http::response<Body>& response,
+                          const Request& request, const ConnectionInfo& info) {
+    response.set(http::field::server, "beast-webserver");
+    response.keep_alive(false);
+    beast::get_lowest_layer(stream).expires_after(15s);
+    if (request.method() == http::verb::head) {
+        http::response_serializer<Body> serializer{response};
+        co_await http::async_write_header(stream, serializer, net::use_awaitable);
+    } else {
+        co_await http::async_write(stream, response, net::use_awaitable);
+    }
+    log_response(request, info, response.result_int());
+}
+
+template<class Stream>
+net::awaitable<void> serve_http(Stream& stream, const Config& config, const ConnectionInfo& info) {
+    auto& transport = beast::get_lowest_layer(stream);
+    beast::flat_buffer buffer;
+    http::request_parser<http::string_body> parser;
+    parser.header_limit(16 * 1024);
+    parser.body_limit(1024 * 1024);
+    transport.expires_after(15s);
+    beast::error_code ec;
+    auto token = net::redirect_error(net::use_awaitable, ec);
+    co_await http::async_read_header(stream, buffer, parser, token);
+
+    auto version = parser.get().version();
+    if (!ec && parser.get().count(http::field::expect)) {
+        if (version != 11 || !beast::iequals(parser.get()[http::field::expect], "100-continue")) {
+            auto response = error_response(http::status::expectation_failed, version);
+            co_await send(stream, response, parser.get(), info);
+            co_return;
+        }
+        http::response<http::empty_body> interim{http::status::continue_, version};
+        co_await http::async_write(stream, interim, net::use_awaitable);
+    }
+    if (!ec && !parser.is_done())
+        co_await http::async_read(stream, buffer, parser, token);
+
+    if (ec) {
+        if (ec.category() == make_error_code(http::error::bad_method).category() &&
+            ec != http::error::end_of_stream && ec != http::error::partial_message) {
+            auto status = ec == http::error::body_limit ? http::status::payload_too_large :
+                ec == http::error::header_limit ? http::status::request_header_fields_too_large :
+                http::status::bad_request;
+            auto response = error_response(status, version == 10 ? 10 : 11);
+            co_await send(stream, response, parser.get(), info);
+        }
+        co_return;
+    }
+
+    auto response = route(config, parser.get(), info);
+    if (auto* file = std::get_if<FileResponse>(&response))
+        co_await send(stream, *file, parser.get(), info);
+    else
+        co_await send(stream, std::get<TextResponse>(response), parser.get(), info);
+}
+
+net::awaitable<void> serve(tcp::socket socket, const Config& config, bool tls) {
+    ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
+                        socket.remote_endpoint().address().to_string()};
+    if (tls) {
+        TlsStream stream(std::move(socket), *config.default_tls);
+        beast::get_lowest_layer(stream).expires_after(15s);
+        co_await stream.async_handshake(ssl::stream_base::server, net::use_awaitable);
+        const auto* name = SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name);
+        info.tls_name = name ? lower(name) : config.default_tls_name;
+        co_await serve_http(stream, config, info);
+        beast::get_lowest_layer(stream).expires_after(2s);
+        beast::error_code ignored;
+        co_await stream.async_shutdown(net::redirect_error(net::use_awaitable, ignored));
+    } else {
+        beast::tcp_stream stream(std::move(socket));
+        co_await serve_http(stream, config, info);
+        beast::error_code ignored;
+        stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
+    }
+}
+
+class Server {
+    const Config& config_;
+    net::io_context accept_context_;
+    net::signal_set signals_{accept_context_, SIGINT, SIGTERM};
+    std::counting_semaphore<32> slots_{32};
+    net::thread_pool workers_{8};
+    std::vector<std::unique_ptr<tcp::acceptor>> listeners_;
+
+    struct Incoming {
+        net::io_context context;
+        tcp::socket socket{context};
+    };
+
+    void accept(tcp::acceptor& listener, bool tls) {
+        auto incoming = std::make_shared<Incoming>();
+        listener.async_accept(incoming->socket, [this, &listener, tls, incoming](beast::error_code ec) {
+            if (!ec && slots_.try_acquire()) {
+                net::post(workers_, [this, tls, incoming] {
+                    try {
+                        net::co_spawn(incoming->context, serve(std::move(incoming->socket), config_, tls),
+                            [](std::exception_ptr error) {
+                                if (!error) return;
+                                try {
+                                    std::rethrow_exception(error);
+                                } catch (const boost::system::system_error&) {
+                                    // Peer disconnects, TLS errors and timeouts end this session.
+                                } catch (const std::exception& failure) {
+                                    std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
+                                }
+                            });
+                        incoming->context.run();
+                    } catch (const std::exception& failure) {
+                        std::osyncstream(std::cerr) << "Worker: " << failure.what() << '\n';
+                    }
+                    slots_.release();
+                });
+            } else if (ec) {
+                if (ec == net::error::operation_aborted) return;
+                std::osyncstream(std::cerr) << "Accept: " << ec.message() << '\n';
+                auto timer = std::make_shared<net::steady_timer>(accept_context_, 1s);
+                timer->async_wait([this, &listener, tls, timer](beast::error_code timer_error) {
+                    if (!timer_error) accept(listener, tls);
+                });
+                return;
+            }
+            accept(listener, tls);
+        });
+    }
+
+public:
+    explicit Server(const Config& config) : config_(config) {
+        for (const auto& [endpoint, tls] : config.listeners) {
+            auto listener = std::make_unique<tcp::acceptor>(accept_context_);
+            listener->open(endpoint.protocol());
+            listener->set_option(tcp::acceptor::reuse_address(true));
+            listener->bind(endpoint);
+            listener->listen();
+            accept(*listener, tls);
+            listeners_.push_back(std::move(listener));
+            std::cerr << (tls ? "HTTPS " : "HTTP ") << endpoint << '\n';
+        }
+    }
+
+    void run() {
+        signals_.async_wait([this](beast::error_code ec, int) {
+            if (!ec) accept_context_.stop();
+        });
+        accept_context_.run();
+        for (auto& listener : listeners_) listener->close();
+        workers_.stop();
+        workers_.join();
+    }
+};
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::cerr << "Usage: beast-webserver CONFIG\n";
+        return 2;
+    }
+    try {
+        Config config;
+        load_config(config, argv[1]);
+        Server(config).run();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
