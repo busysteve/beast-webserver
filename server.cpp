@@ -191,7 +191,9 @@ bool beneath(const fs::path& root, const fs::path& candidate) {
 
 std::string_view mime_type(const fs::path& path) {
     static const std::map<std::string_view, std::string_view> types{
-        {".html", "text/html; charset=utf-8"}, {".css", "text/css; charset=utf-8"},
+        {".htm", "text/html"}, 
+        {".mp3", "audio/mpeg; charset=utf-8"}, 
+        {".html", "text/html"}, {".css", "text/css; charset=utf-8"},
         {".js", "text/javascript; charset=utf-8"}, {".json", "application/json"},
         {".txt", "text/plain; charset=utf-8"}, {".svg", "image/svg+xml"},
         {".png", "image/png"}, {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
@@ -205,7 +207,8 @@ std::string_view mime_type(const fs::path& path) {
 
 TextResponse error_response(http::status status, unsigned version) {
     TextResponse response{status, version};
-    response.set(http::field::content_type, "text/plain; charset=utf-8");
+    //response.set(http::field::content_type, "text/plain; charset=utf-8");
+    response.set(http::field::content_type, "text/plain");
     response.body() = std::string(response.reason()) + "\n";
     response.prepare_payload();
     return response;
