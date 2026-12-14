@@ -78,7 +78,7 @@ The proxy forwards HTTP/1.1 requests with the original method, request target, q
 
 For `https://` upstreams, TLS 1.2 or newer is required and the upstream certificate and hostname or IP address are verified. By default the system trust store is used; specify an optional `UPSTREAM_CA` PEM file path (or `-` for the system store) to verify against a private CA or self-signed upstream certificate.
 
-Upstream responses are capped at 8 MiB and 15 seconds, returning `502 Bad Gateway` on upstream errors and `504 Gateway Timeout` on timeouts.
+Upstream responses are capped at 8 MiB and 15 seconds by default (configurable with `proxy_timeout SECONDS`, `1`–`3600`), returning `502 Bad Gateway` on upstream errors and `504 Gateway Timeout` on timeouts. WebSocket upgrades (`Upgrade: websocket` / `101 Switching Protocols`) are proxied bidirectionally for both `proxy` and `route` entries, over HTTP and HTTPS.
 
 ## Static files and CGI
 

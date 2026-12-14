@@ -32,7 +32,7 @@ using namespace std::chrono_literals;
 using Request = http::request<http::string_body>;
 using TextResponse = http::response<http::string_body>;
 using FileResponse = http::response<http::file_body>;
-using Response = std::variant<TextResponse, FileResponse>;
+using Response = std::variant<std::monostate, TextResponse, FileResponse>;
 using TlsStream = beast::ssl_stream<beast::tcp_stream>;
 
 struct ProxyRoute {
@@ -54,6 +54,7 @@ struct Config {
     std::vector<std::pair<tcp::endpoint, bool>> listeners;
     ssl::context* default_tls = nullptr;
     std::string default_tls_name;
+    std::chrono::seconds proxy_timeout{15};
 };
 
 std::string lower(std::string_view value) {
@@ -210,6 +211,11 @@ void load_config(Config& config, const fs::path& path) {
                     std::make_unique<ProxyUpstream>(parse_proxy_upstream(upstream, ca_path, true))
                 };
                 pending_routes.push_back({number, std::move(name), std::move(entry)});
+            } else if (directive == "proxy_timeout") {
+                unsigned seconds;
+                if (!(fields >> seconds) || seconds == 0 || seconds > 3600)
+                    throw std::runtime_error("Expected a proxy timeout in seconds (1-3600)");
+                config.proxy_timeout = std::chrono::seconds(seconds);
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -409,9 +415,12 @@ std::string build_route_target(const ProxyUpstream& upstream, std::string_view r
     return target;
 }
 
+template<class Stream>
 net::awaitable<Response> route(
+    Stream& stream, beast::flat_buffer& buffer,
     const Config& config, const Request& request, const ConnectionInfo& connection) {
     const auto error = [&](http::status status) { return error_response(status, request.version()); };
+    const auto on_upgrade = [&](unsigned status) { log_response(request, connection, status); };
     auto host = host_name(request);
     if (host.empty()) co_return error(http::status::bad_request);
     auto site = config.sites.find(host);
@@ -442,11 +451,14 @@ net::awaitable<Response> route(
                     ? std::string_view{} : raw_target.substr(query_start);
                 auto upstream_target = build_route_target(
                     *entry.upstream, raw_target, suffix, raw_query);
-                co_return co_await run_proxy(
-                    *entry.upstream, request,
+                auto result = co_await run_proxy(
+                    stream, buffer, *entry.upstream, request,
                     {std::string(request[http::field::host]), connection.server_port,
                      connection.remote_address, !connection.tls_name.empty(),
-                     std::move(upstream_target)});
+                     std::move(upstream_target), config.proxy_timeout},
+                    on_upgrade);
+                if (result.upgraded) co_return std::monostate{};
+                co_return std::move(result.response);
             }
         }
     }
@@ -454,10 +466,14 @@ net::awaitable<Response> route(
     if (site->second.proxy) {
         if (!valid_proxy_target(request.target(), request.method()))
             co_return error(http::status::bad_request);
-        co_return co_await run_proxy(
-            *site->second.proxy, request,
+        auto result = co_await run_proxy(
+            stream, buffer, *site->second.proxy, request,
             {std::string(request[http::field::host]), connection.server_port,
-             connection.remote_address, !connection.tls_name.empty(), {}});
+             connection.remote_address, !connection.tls_name.empty(), {},
+             config.proxy_timeout},
+            on_upgrade);
+        if (result.upgraded) co_return std::monostate{};
+        co_return std::move(result.response);
     }
 
     std::string_view target = request.target();
@@ -557,11 +573,12 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config, const Conn
         co_return;
     }
 
-    auto response = co_await route(config, parser.get(), info);
+    transport.expires_never();
+    auto response = co_await route(stream, buffer, config, parser.get(), info);
     if (auto* file = std::get_if<FileResponse>(&response))
         co_await send(stream, *file, parser.get(), info);
-    else
-        co_await send(stream, std::get<TextResponse>(response), parser.get(), info);
+    else if (auto* text = std::get_if<TextResponse>(&response))
+        co_await send(stream, *text, parser.get(), info);
 }
 
 net::awaitable<void> serve(tcp::socket socket, const Config& config, bool tls) {

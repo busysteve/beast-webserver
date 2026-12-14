@@ -202,6 +202,14 @@ route alpha.test /secure https://127.0.0.1:9443/backend tls/upstream-ca.pem
 | `UPSTREAM_URL` | `http://host[:port][/base_path]` or `https://host[:port][/base_path]` (supports DNS names, IPv4, and bracketed IPv6). When no path is present, the original request path is forwarded unchanged. When a path is present (such as `/` or `/v2`), the matched `URI_PREFIX` is replaced with that path. |
 | `UPSTREAM_CA` | Optional. Same as `proxy`: PEM CA bundle or self-signed cert for `https://` upstreams (`-` or omitted uses the system trust store). |
 
+#### `proxy_timeout SECONDS`
+
+Sets the upstream deadline in seconds for all `proxy` and `route` requests (default: `15`, allowed range: `1`–`3600`). Useful for slow backends such as LLM inference endpoints.
+
+```text
+proxy_timeout 300
+```
+
 ---
 
 ## Virtual Hosting and TLS (SNI)
@@ -386,11 +394,18 @@ printf 'Created!\n'
 
 ### Response Forwarding
 
-- Buffers the upstream response (headers up to 64 KiB, body up to 8 MiB) before sending it to the client.
+- Buffers normal HTTP upstream responses (headers up to 64 KiB, body up to 8 MiB) before sending them to the client.
 - Preserves status code, reason phrase, and repeated response headers.
 - Strips hop-by-hop headers (including those listed in the upstream `Connection` header) and replaces `Server` with `beast-webserver`.
-- Skips up to 8 interim `1xx` responses (e.g., `100 Continue`, `103 Early Hints`). `101 Switching Protocols` (WebSockets/upgrades) is not supported and returns `502 Bad Gateway`.
+- Skips up to 8 interim `1xx` responses (e.g., `100 Continue`, `103 Early Hints`).
 - For `HEAD` requests, preserves the upstream `Content-Length` without sending a body. For `204`, `205`, and `304`, no body is sent.
+
+### WebSocket Proxying
+
+- Supported on both `proxy` and `route` entries over HTTP (`ws://`) and HTTPS (`wss://`) frontends and upstreams.
+- When an HTTP/1.1 `GET` request includes `Connection: Upgrade`, `Upgrade: websocket`, and `Sec-WebSocket-Key`, `beast-webserver` forwards the upgrade headers to the upstream server.
+- If the upstream replies with `101 Switching Protocols` and `Upgrade: websocket`, `beast-webserver` forwards the `101` response headers, logs `status=101`, and relays raw frames bidirectionally until either side closes or remains idle (idle timeout is `max(proxy_timeout, 300s)`).
+- If the upstream rejects the upgrade with a non-`101` status (e.g. `403`), that response is returned to the client normally. An unexpected `101` on a non-WebSocket request returns `502 Bad Gateway`.
 
 ### Upstream TLS Verification (`https://` Upstreams)
 
@@ -401,7 +416,7 @@ printf 'Created!\n'
 
 ### Proxy Errors and Timeouts
 
-- The entire upstream operation (DNS lookup, TCP connect, TLS handshake, request write, and response read) shares a single **15-second** deadline.
+- The entire upstream HTTP exchange (DNS lookup, TCP connect, TLS handshake, request write, and response read) shares a single deadline configured by `proxy_timeout` (default **15 seconds**, configurable up to **3600 seconds**).
 - Timeout returns `504 Gateway Timeout`.
 - DNS failures, refused connections, TLS verification failures, invalid upstream responses, or responses exceeding size limits return `502 Bad Gateway`.
 
@@ -442,6 +457,7 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | Status | Cause |
 | --- | --- |
 | `100 Continue` | Interim response sent when an HTTP/1.1 client sends `Expect: 100-continue`. |
+| `101 Switching Protocols` | WebSocket upgrade accepted by a proxied upstream (`proxy` or `route`). |
 | `200 OK` | Static file served (or default CGI status). |
 | `302 Found` | Default CGI status when `Location` is set without `Status`. |
 | `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
@@ -451,8 +467,8 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `417 Expectation Failed` | Unsupported `Expect` header value or `Expect` sent with HTTP/1.0. |
 | `421 Misdirected Request` | HTTP `Host` header on an HTTPS connection does not match the SNI-selected site. |
 | `431 Request Header Fields Too Large` | Request headers exceed 16 KiB. |
-| `502 Bad Gateway` | CGI failure (non-zero exit, invalid headers, output > 8 MiB) or upstream proxy error (DNS/connect/TLS/protocol/size-limit failure, or `101` upgrade). |
-| `504 Gateway Timeout` | CGI execution exceeded 10 seconds, or reverse proxy upstream exceeded 15 seconds. |
+| `502 Bad Gateway` | CGI failure (non-zero exit, invalid headers, output > 8 MiB) or upstream proxy error (DNS/connect/TLS/protocol/size-limit failure, or unexpected `101` upgrade). |
+| `504 Gateway Timeout` | CGI execution exceeded 10 seconds, or reverse proxy upstream exceeded `proxy_timeout` (default 15 seconds). |
 
 ---
 
@@ -474,7 +490,8 @@ These values are compiled into the server and are not currently configurable at 
 | CGI execution timeout | `10 s` |
 | CGI stdout total limit | `8 MiB` |
 | CGI response header block limit | `16 KiB` |
-| Reverse proxy total upstream timeout | `15 s` |
+| Reverse proxy total upstream timeout | `15 s` default (configurable via `proxy_timeout`, `1`–`3600 s`) |
+| WebSocket proxy idle timeout | `max(proxy_timeout, 300 s)` |
 | Reverse proxy upstream response header limit | `64 KiB` |
 | Reverse proxy upstream response body limit | `8 MiB` |
 | Reverse proxy max skipped `1xx` responses | `8` |
@@ -513,8 +530,7 @@ WantedBy=multi-user.target
 
 ## Known Limitations
 
-- **HTTP/1.1 only, no keep-alive:** One request per TCP/TLS connection; HTTP/2 and HTTP/3 are not supported.
-- **No WebSockets / protocol upgrades:** Upstream `101 Switching Protocols` responses fail with `502 Bad Gateway`.
-- **Buffered proxy & CGI responses:** Responses larger than 8 MiB or long-lived streams (e.g., SSE) are not supported. Static files are streamed directly via `file_body` without the 8 MiB cap.
+- **HTTP/1.1 only, no HTTP keep-alive:** One HTTP request per TCP/TLS connection (WebSocket upgrades tunnel over the upgraded connection until closed); HTTP/2 and HTTP/3 are not supported.
+- **Buffered non-WebSocket proxy & CGI responses:** Normal HTTP proxy and CGI responses larger than 8 MiB or long-lived HTTP streams (e.g., SSE) are not supported. Static files are streamed directly via `file_body` without the 8 MiB cap, and WebSocket connections stream bidirectionally without the 8 MiB cap.
 - **No automatic HTTP → HTTPS redirect:** Configure redirection externally or handle it in an upstream/CGI handler if needed.
 - **No live reload:** Updating the config file or renewing TLS certificates requires restarting the server.

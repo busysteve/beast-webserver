@@ -2,6 +2,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/asio/cancel_after.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/ssl.hpp>
@@ -25,7 +26,8 @@ namespace http = beast::http;
 using net::ip::tcp;
 using namespace std::chrono_literals;
 
-constexpr auto proxy_timeout = 15s;
+constexpr auto default_proxy_timeout = 15s;
+constexpr auto min_ws_idle_timeout = 300s;
 constexpr std::size_t max_response_header = 64 * 1024;
 constexpr std::size_t max_response_body = 8 * 1024 * 1024;
 
@@ -90,9 +92,9 @@ std::string_view trim_ows(std::string_view value) {
     return value;
 }
 
-std::vector<std::string> collect_connection_tokens(const http::fields& fields) {
+std::vector<std::string> collect_header_tokens(const http::fields& fields, http::field header) {
     std::vector<std::string> tokens;
-    auto [first, last] = fields.equal_range(http::field::connection);
+    auto [first, last] = fields.equal_range(header);
     for (auto it = first; it != last; ++it) {
         std::string_view remaining = it->value();
         while (!remaining.empty()) {
@@ -104,6 +106,28 @@ std::vector<std::string> collect_connection_tokens(const http::fields& fields) {
         }
     }
     return tokens;
+}
+
+bool has_token(const std::vector<std::string>& tokens, std::string_view expected) {
+    return std::any_of(tokens.begin(), tokens.end(),
+                       [&](const std::string& token) { return beast::iequals(token, expected); });
+}
+
+bool is_websocket_upgrade(const http::request<http::string_body>& request) {
+    if (request.method() != http::verb::get || request.version() != 11) return false;
+    auto connection_tokens = collect_header_tokens(request, http::field::connection);
+    auto upgrade_tokens = collect_header_tokens(request, http::field::upgrade);
+    return has_token(connection_tokens, "upgrade") &&
+           has_token(upgrade_tokens, "websocket") &&
+           request.count("Sec-WebSocket-Key") > 0;
+}
+
+bool is_websocket_switching(const http::response_header<>& header) {
+    if (header.result_int() != 101) return false;
+    auto connection_tokens = collect_header_tokens(header, http::field::connection);
+    auto upgrade_tokens = collect_header_tokens(header, http::field::upgrade);
+    return has_token(connection_tokens, "upgrade") &&
+           has_token(upgrade_tokens, "websocket");
 }
 
 bool is_hop_by_hop(std::string_view name, const std::vector<std::string>& connection_tokens) {
@@ -121,7 +145,8 @@ bool is_hop_by_hop(std::string_view name, const std::vector<std::string>& connec
 http::request<http::string_body> build_upstream_request(
     const ProxyUpstream& upstream,
     const http::request<http::string_body>& request,
-    const ProxyClient& client) {
+    const ProxyClient& client,
+    bool websocket) {
     http::request<http::string_body> out;
     if (request.method() != http::verb::unknown)
         out.method(request.method());
@@ -130,7 +155,7 @@ http::request<http::string_body> build_upstream_request(
     out.target(client.target.empty() ? request.target() : beast::string_view(client.target));
     out.version(11);
 
-    auto connection_tokens = collect_connection_tokens(request);
+    auto connection_tokens = collect_header_tokens(request, http::field::connection);
     std::string forwarded_for;
     for (const auto& field : request) {
         auto name = field.name_string();
@@ -157,7 +182,12 @@ http::request<http::string_body> build_upstream_request(
     forwarded_for += client.remote_address;
 
     out.set(http::field::host, upstream.host_header);
-    out.keep_alive(false);
+    if (websocket) {
+        out.set(http::field::connection, "Upgrade");
+        out.set(http::field::upgrade, "websocket");
+    } else {
+        out.keep_alive(false);
+    }
     out.set("X-Forwarded-For", forwarded_for);
     out.set("X-Forwarded-Proto", client.tls ? "https" : "http");
     out.set("X-Forwarded-Host", client.host);
@@ -171,6 +201,25 @@ http::request<http::string_body> build_upstream_request(
     return out;
 }
 
+http::response<http::empty_body> build_upgrade_response(
+    const http::response_header<>& upstream_header) {
+    http::response<http::empty_body> out{http::status::switching_protocols, 11};
+    if (!upstream_header.reason().empty())
+        out.reason(upstream_header.reason());
+
+    auto connection_tokens = collect_header_tokens(upstream_header, http::field::connection);
+    for (const auto& field : upstream_header) {
+        auto name = field.name_string();
+        if (is_hop_by_hop(name, connection_tokens)) continue;
+        if (beast::iequals(name, "Server") || beast::iequals(name, "Content-Length")) continue;
+        out.insert(name, field.value());
+    }
+    out.set(http::field::connection, "Upgrade");
+    out.set(http::field::upgrade, "websocket");
+    out.set(http::field::server, "beast-webserver");
+    return out;
+}
+
 http::response<http::string_body> build_client_response(
     http::response<http::string_body>& upstream_response,
     bool is_head, unsigned client_version) {
@@ -179,7 +228,7 @@ http::response<http::string_body> build_client_response(
     if (!upstream_response.reason().empty())
         out.reason(upstream_response.reason());
 
-    auto connection_tokens = collect_connection_tokens(upstream_response);
+    auto connection_tokens = collect_header_tokens(upstream_response, http::field::connection);
     for (const auto& field : upstream_response) {
         auto name = field.name_string();
         if (is_hop_by_hop(name, connection_tokens)) continue;
@@ -206,40 +255,194 @@ http::response<http::string_body> proxy_error(http::status status, unsigned vers
     return response;
 }
 
-template<class Stream>
-net::awaitable<http::response<http::string_body>> exchange(
-    Stream& stream,
+template<class Src, class Dst>
+net::awaitable<void> pump(Src& src, Dst& dst, std::chrono::seconds idle_timeout) {
+    std::array<char, 16384> buf;
+    beast::error_code ec;
+    auto token = net::redirect_error(net::use_awaitable, ec);
+    for (;;) {
+        beast::get_lowest_layer(src).expires_after(idle_timeout);
+        auto n = co_await src.async_read_some(net::buffer(buf), token);
+        if (ec || n == 0) break;
+        beast::get_lowest_layer(dst).expires_after(idle_timeout);
+        co_await net::async_write(dst, net::buffer(buf.data(), n), token);
+        if (ec) break;
+    }
+}
+
+template<class ClientStream, class UpstreamStream>
+net::awaitable<void> relay_websocket(
+    ClientStream& client, UpstreamStream& upstream,
+    beast::flat_buffer& client_buf, beast::flat_buffer& upstream_buf,
+    std::chrono::seconds idle_timeout) {
+    beast::error_code ec;
+    auto token = net::redirect_error(net::use_awaitable, ec);
+    if (upstream_buf.size() > 0) {
+        beast::get_lowest_layer(client).expires_after(idle_timeout);
+        co_await net::async_write(client, upstream_buf.data(), token);
+        upstream_buf.consume(upstream_buf.size());
+        if (ec) co_return;
+    }
+    if (client_buf.size() > 0) {
+        beast::get_lowest_layer(upstream).expires_after(idle_timeout);
+        co_await net::async_write(upstream, client_buf.data(), token);
+        client_buf.consume(client_buf.size());
+        if (ec) co_return;
+    }
+    using namespace net::experimental::awaitable_operators;
+    co_await (pump(client, upstream, idle_timeout) || pump(upstream, client, idle_timeout));
+}
+
+template<class ClientStream, class UpstreamStream>
+net::awaitable<ProxyResult> exchange(
+    ClientStream& client_stream,
+    beast::flat_buffer& client_buffer,
+    UpstreamStream& upstream_stream,
     const http::request<http::string_body>& upstream_request,
     bool is_head,
+    bool allow_websocket,
     unsigned client_version,
+    std::chrono::seconds idle_timeout,
+    const std::function<void(unsigned)>& on_upgrade,
     beast::error_code& ec) {
     auto token = net::redirect_error(net::use_awaitable, ec);
-    co_await http::async_write(stream, upstream_request, token);
-    if (ec) co_return http::response<http::string_body>{};
+    co_await http::async_write(upstream_stream, upstream_request, token);
+    if (ec) co_return ProxyResult{};
 
-    beast::flat_buffer buffer;
+    beast::flat_buffer upstream_buffer;
     for (int interim = 0; interim < 8; ++interim) {
         http::response_parser<http::string_body> parser;
         parser.header_limit(max_response_header);
         parser.body_limit(max_response_body);
         if (is_head) parser.skip(true);
-        co_await http::async_read(stream, buffer, parser, token);
-        if (ec) co_return http::response<http::string_body>{};
+        co_await http::async_read_header(upstream_stream, upstream_buffer, parser, token);
+        if (ec) co_return ProxyResult{};
 
         unsigned status = parser.get().result_int();
-        if (status >= 100 && status < 200) {
-            if (status == 101) {
+        if (status == 101) {
+            if (!allow_websocket || !is_websocket_switching(parser.get())) {
                 ec = http::error::bad_status;
-                co_return http::response<http::string_body>{};
+                co_return ProxyResult{};
             }
+            auto upgrade_resp = build_upgrade_response(parser.get());
+            beast::get_lowest_layer(client_stream).expires_after(15s);
+            http::response_serializer<http::empty_body> serializer{upgrade_resp};
+            beast::error_code client_ec;
+            co_await http::async_write_header(
+                client_stream, serializer, net::redirect_error(net::use_awaitable, client_ec));
+            if (client_ec) co_return ProxyResult{true, {}};
+            if (on_upgrade) on_upgrade(101);
+            co_await relay_websocket(
+                client_stream, upstream_stream, client_buffer, upstream_buffer, idle_timeout);
+            co_return ProxyResult{true, {}};
+        }
+        if (status >= 100 && status < 200) {
             continue;
         }
+        if (!parser.is_done()) {
+            co_await http::async_read(upstream_stream, upstream_buffer, parser, token);
+            if (ec) co_return ProxyResult{};
+        }
         auto upstream_response = parser.release();
-        co_return build_client_response(upstream_response, is_head, client_version);
+        co_return ProxyResult{false, build_client_response(upstream_response, is_head, client_version)};
     }
 
     ec = http::error::bad_status;
-    co_return http::response<http::string_body>{};
+    co_return ProxyResult{};
+}
+
+template<class ClientStream>
+net::awaitable<ProxyResult> run_proxy_impl(
+    ClientStream& client_stream,
+    beast::flat_buffer& client_buffer,
+    const ProxyUpstream& upstream,
+    const http::request<http::string_body>& request,
+    const ProxyClient& client,
+    std::function<void(unsigned)> on_upgrade) {
+    const unsigned client_version = request.version();
+    const bool is_head = request.method() == http::verb::head;
+    const bool websocket = is_websocket_upgrade(request);
+    const auto timeout = client.timeout.count() > 0 ? client.timeout : default_proxy_timeout;
+    const auto idle_timeout = std::max(timeout, min_ws_idle_timeout);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+    beast::error_code ec;
+    bool timed_out = false;
+    try {
+        auto executor = co_await net::this_coro::executor;
+        auto upstream_request = build_upstream_request(upstream, request, client, websocket);
+
+        tcp::resolver resolver(executor);
+        auto endpoints = co_await resolver.async_resolve(
+            upstream.host, upstream.port,
+            net::cancel_after(timeout, net::redirect_error(net::use_awaitable, ec)));
+        if (ec) {
+            timed_out = (ec == net::error::operation_aborted);
+        } else {
+            beast::tcp_stream tcp_stream(executor);
+            tcp_stream.expires_at(deadline);
+            auto token = net::redirect_error(net::use_awaitable, ec);
+            co_await tcp_stream.async_connect(endpoints, token);
+
+            if (!ec && upstream.tls) {
+                beast::ssl_stream<beast::tcp_stream> tls_stream(
+                    std::move(tcp_stream), *upstream.tls_context);
+                boost::system::error_code ip_ec;
+                net::ip::make_address(upstream.host, ip_ec);
+                if (!ip_ec) {
+                    if (X509_VERIFY_PARAM_set1_ip_asc(
+                            SSL_get0_param(tls_stream.native_handle()),
+                            upstream.host.c_str()) != 1)
+                        throw std::runtime_error("Could not configure upstream TLS IP verification");
+                } else {
+                    if (!SSL_set_tlsext_host_name(
+                            tls_stream.native_handle(), upstream.host.c_str()))
+                        throw std::runtime_error("Could not set upstream TLS SNI hostname");
+                    if (X509_VERIFY_PARAM_set1_host(
+                            SSL_get0_param(tls_stream.native_handle()),
+                            upstream.host.data(), upstream.host.size()) != 1)
+                        throw std::runtime_error("Could not configure upstream TLS hostname verification");
+                }
+                co_await tls_stream.async_handshake(ssl::stream_base::client, token);
+                if (!ec) {
+                    auto result = co_await exchange(
+                        client_stream, client_buffer, tls_stream, upstream_request,
+                        is_head, websocket, client_version, idle_timeout, on_upgrade, ec);
+                    if (!ec) {
+                        beast::get_lowest_layer(tls_stream).expires_after(2s);
+                        beast::error_code ignored;
+                        co_await tls_stream.async_shutdown(
+                            net::redirect_error(net::use_awaitable, ignored));
+                        co_return result;
+                    }
+                }
+            } else if (!ec) {
+                auto result = co_await exchange(
+                    client_stream, client_buffer, tcp_stream, upstream_request,
+                    is_head, websocket, client_version, idle_timeout, on_upgrade, ec);
+                if (!ec) {
+                    beast::error_code ignored;
+                    tcp_stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
+                    co_return result;
+                }
+            }
+            if (ec == beast::error::timeout) timed_out = true;
+        }
+    } catch (const std::exception& failure) {
+        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                    << ": " << failure.what() << '\n';
+        co_return ProxyResult{false, proxy_error(http::status::bad_gateway, client_version)};
+    }
+
+    if (timed_out) {
+        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                    << ": timed out\n";
+        co_return ProxyResult{false, proxy_error(http::status::gateway_timeout, client_version)};
+    }
+
+    std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                << ": " << ec.message() << '\n';
+    co_return ProxyResult{false, proxy_error(http::status::bad_gateway, client_version)};
 }
 } // namespace
 
@@ -332,87 +535,24 @@ ProxyUpstream parse_proxy_upstream(
     return upstream;
 }
 
-net::awaitable<http::response<http::string_body>> run_proxy(
+net::awaitable<ProxyResult> run_proxy(
+    beast::tcp_stream& client_stream,
+    beast::flat_buffer& client_buffer,
     const ProxyUpstream& upstream,
     const http::request<http::string_body>& request,
-    const ProxyClient& client) {
-    const unsigned client_version = request.version();
-    const bool is_head = request.method() == http::verb::head;
-    const auto deadline = std::chrono::steady_clock::now() + proxy_timeout;
+    const ProxyClient& client,
+    std::function<void(unsigned)> on_upgrade) {
+    co_return co_await run_proxy_impl(
+        client_stream, client_buffer, upstream, request, client, std::move(on_upgrade));
+}
 
-    beast::error_code ec;
-    bool timed_out = false;
-    try {
-        auto executor = co_await net::this_coro::executor;
-        auto upstream_request = build_upstream_request(upstream, request, client);
-
-        tcp::resolver resolver(executor);
-        auto endpoints = co_await resolver.async_resolve(
-            upstream.host, upstream.port,
-            net::cancel_after(proxy_timeout, net::redirect_error(net::use_awaitable, ec)));
-        if (ec) {
-            timed_out = (ec == net::error::operation_aborted);
-        } else {
-            beast::tcp_stream tcp_stream(executor);
-            tcp_stream.expires_at(deadline);
-            auto token = net::redirect_error(net::use_awaitable, ec);
-            co_await tcp_stream.async_connect(endpoints, token);
-
-            if (!ec && upstream.tls) {
-                beast::ssl_stream<beast::tcp_stream> tls_stream(
-                    std::move(tcp_stream), *upstream.tls_context);
-                boost::system::error_code ip_ec;
-                net::ip::make_address(upstream.host, ip_ec);
-                if (!ip_ec) {
-                    if (X509_VERIFY_PARAM_set1_ip_asc(
-                            SSL_get0_param(tls_stream.native_handle()),
-                            upstream.host.c_str()) != 1)
-                        throw std::runtime_error("Could not configure upstream TLS IP verification");
-                } else {
-                    if (!SSL_set_tlsext_host_name(
-                            tls_stream.native_handle(), upstream.host.c_str()))
-                        throw std::runtime_error("Could not set upstream TLS SNI hostname");
-                    if (X509_VERIFY_PARAM_set1_host(
-                            SSL_get0_param(tls_stream.native_handle()),
-                            upstream.host.data(), upstream.host.size()) != 1)
-                        throw std::runtime_error("Could not configure upstream TLS hostname verification");
-                }
-                co_await tls_stream.async_handshake(ssl::stream_base::client, token);
-                if (!ec) {
-                    auto response = co_await exchange(
-                        tls_stream, upstream_request, is_head, client_version, ec);
-                    if (!ec) {
-                        beast::get_lowest_layer(tls_stream).expires_after(2s);
-                        beast::error_code ignored;
-                        co_await tls_stream.async_shutdown(
-                            net::redirect_error(net::use_awaitable, ignored));
-                        co_return response;
-                    }
-                }
-            } else if (!ec) {
-                auto response = co_await exchange(
-                    tcp_stream, upstream_request, is_head, client_version, ec);
-                if (!ec) {
-                    beast::error_code ignored;
-                    tcp_stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
-                    co_return response;
-                }
-            }
-            if (ec == beast::error::timeout) timed_out = true;
-        }
-    } catch (const std::exception& failure) {
-        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                    << ": " << failure.what() << '\n';
-        co_return proxy_error(http::status::bad_gateway, client_version);
-    }
-
-    if (timed_out) {
-        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                    << ": timed out\n";
-        co_return proxy_error(http::status::gateway_timeout, client_version);
-    }
-
-    std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                << ": " << ec.message() << '\n';
-    co_return proxy_error(http::status::bad_gateway, client_version);
+net::awaitable<ProxyResult> run_proxy(
+    beast::ssl_stream<beast::tcp_stream>& client_stream,
+    beast::flat_buffer& client_buffer,
+    const ProxyUpstream& upstream,
+    const http::request<http::string_body>& request,
+    const ProxyClient& client,
+    std::function<void(unsigned)> on_upgrade) {
+    co_return co_await run_proxy_impl(
+        client_stream, client_buffer, upstream, request, client, std::move(on_upgrade));
 }
