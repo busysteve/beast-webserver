@@ -1,6 +1,6 @@
 # Beast webserver
 
-A small Linux HTTP/1.1 server in C++20. Boost.Asio handles connections and TLS I/O, Boost.Beast parses HTTP and streams static files, and OpenSSL loads a PEM certificate chain and private key for each HTTPS site. The HTTP Host header selects the site. HTTPS uses SNI to select the certificate and requires the HTTP host to match that selection.
+A small Linux HTTP/1.1 server in C++20. Boost.Asio handles connections and TLS I/O, Boost.Beast parses HTTP and streams static files, and OpenSSL loads a PEM certificate chain and private key for each HTTPS site. The HTTP Host header selects the site or reverse proxy. HTTPS uses SNI to select the certificate and requires the HTTP host to match that selection.
 
 ## Build and run
 
@@ -25,7 +25,7 @@ curl -H 'Host: alpha.test' --data 'hello CGI' \
 
 Each `http IP PORT` or `https IP PORT` line adds a listener. Each
 `site HOST DOCUMENT_ROOT CGI_ROOT CERTIFICATE PRIVATE_KEY` line defines a
-virtual host. Paths are relative to the config file unless absolute. Double-quote paths that contain spaces. Use `-` to disable CGI or for both TLS fields on an HTTP-only site. Lines beginning with `#` are comments.
+virtual host, and each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line defines a full-site reverse proxy. Paths are relative to the config file unless absolute. Double-quote paths that contain spaces. Use `-` to disable CGI or for both TLS fields on an HTTP-only site or proxy. Lines beginning with `#` are comments.
 
 For a local TLS demo, generate separate self-signed certificates from the project directory.
 
@@ -57,6 +57,22 @@ curl --noproxy '*' --resolve beta.test:8443:127.0.0.1 \
 ```
 
 Use the certificate chain and matching unencrypted PEM private key from your certificate provider for a real domain. Keep private keys outside document and CGI roots. Certificates load at startup. A client that omits SNI receives the first configured certificate and can request that site's hostname.
+
+## Reverse proxy
+
+Each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line forwards all requests for `HOST` to `UPSTREAM_URL` (`http://host[:port]` or `https://host[:port]`, including bracketed IPv6 literals such as `http://[::1]:3000`). Hostnames must be unique across `site` and `proxy` entries.
+
+```text
+proxy app.test http://127.0.0.1:3000 - -
+proxy secure.test https://backend.internal:8443 tls/secure.pem tls/secure.key
+proxy local-tls.test https://127.0.0.1:9443 tls/local.pem tls/local.key tls/upstream-ca.pem
+```
+
+The proxy forwards HTTP/1.1 requests with the original method, request target, query string, and body, sets `Host` to the upstream authority, strips hop-by-hop headers (including those listed in `Connection`), and sets `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Port`.
+
+For `https://` upstreams, TLS 1.2 or newer is required and the upstream certificate and hostname or IP address are verified. By default the system trust store is used; specify an optional `UPSTREAM_CA` PEM file path (or `-` for the system store) to verify against a private CA or self-signed upstream certificate.
+
+Upstream responses are capped at 8 MiB and 15 seconds, returning `502 Bad Gateway` on upstream errors and `504 Gateway Timeout` on timeouts.
 
 ## Static files and CGI
 

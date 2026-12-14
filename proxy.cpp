@@ -1,0 +1,382 @@
+#include "proxy.hpp"
+
+#include <boost/asio.hpp>
+#include <boost/asio/cancel_after.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/ssl.hpp>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <syncstream>
+#include <vector>
+
+namespace {
+namespace net = boost::asio;
+namespace ssl = net::ssl;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using net::ip::tcp;
+using namespace std::chrono_literals;
+
+constexpr auto proxy_timeout = 15s;
+constexpr std::size_t max_response_header = 64 * 1024;
+constexpr std::size_t max_response_body = 8 * 1024 * 1024;
+
+std::string lower(std::string_view value) {
+    std::string result(value);
+    for (char& c : result)
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return result;
+}
+
+bool valid_hostname(std::string_view name) {
+    return !name.empty() && name.size() <= 253 &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == name.npos &&
+           name.front() != '.' && name.front() != '-' &&
+           name.back() != '.' && name.back() != '-';
+}
+
+unsigned parse_port(std::string_view text) {
+    if (text.empty() || text.find_first_not_of("0123456789") != text.npos)
+        throw std::runtime_error("Invalid port in upstream URL");
+    unsigned port = 0;
+    auto parsed = std::from_chars(text.data(), text.data() + text.size(), port);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        port == 0 || port > 65535)
+        throw std::runtime_error("Invalid port in upstream URL");
+    return port;
+}
+
+std::string_view trim_ows(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+        value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.remove_suffix(1);
+    return value;
+}
+
+std::vector<std::string> collect_connection_tokens(const http::fields& fields) {
+    std::vector<std::string> tokens;
+    auto [first, last] = fields.equal_range(http::field::connection);
+    for (auto it = first; it != last; ++it) {
+        std::string_view remaining = it->value();
+        while (!remaining.empty()) {
+            auto comma = remaining.find(',');
+            auto token = trim_ows(remaining.substr(0, comma));
+            if (!token.empty()) tokens.emplace_back(token);
+            if (comma == remaining.npos) break;
+            remaining.remove_prefix(comma + 1);
+        }
+    }
+    return tokens;
+}
+
+bool is_hop_by_hop(std::string_view name, const std::vector<std::string>& connection_tokens) {
+    constexpr std::array<std::string_view, 9> fixed{
+        "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+        "Proxy-Connection", "TE", "Trailer", "Transfer-Encoding", "Upgrade"
+    };
+    if (std::any_of(fixed.begin(), fixed.end(),
+                    [&](std::string_view field) { return beast::iequals(name, field); }))
+        return true;
+    return std::any_of(connection_tokens.begin(), connection_tokens.end(),
+                       [&](const std::string& token) { return beast::iequals(name, token); });
+}
+
+http::request<http::string_body> build_upstream_request(
+    const ProxyUpstream& upstream,
+    const http::request<http::string_body>& request,
+    const ProxyClient& client) {
+    http::request<http::string_body> out;
+    if (request.method() != http::verb::unknown)
+        out.method(request.method());
+    else
+        out.method_string(request.method_string());
+    out.target(request.target());
+    out.version(11);
+
+    auto connection_tokens = collect_connection_tokens(request);
+    std::string forwarded_for;
+    for (const auto& field : request) {
+        auto name = field.name_string();
+        if (beast::iequals(name, "X-Forwarded-For")) {
+            auto value = trim_ows(field.value());
+            if (!value.empty()) {
+                if (!forwarded_for.empty()) forwarded_for += ", ";
+                forwarded_for += value;
+            }
+            continue;
+        }
+        if (is_hop_by_hop(name, connection_tokens)) continue;
+        if (beast::iequals(name, "Host") ||
+            beast::iequals(name, "Content-Length") ||
+            beast::iequals(name, "Expect") ||
+            beast::iequals(name, "X-Forwarded-Proto") ||
+            beast::iequals(name, "X-Forwarded-Host") ||
+            beast::iequals(name, "X-Forwarded-Port"))
+            continue;
+        out.insert(name, field.value());
+    }
+
+    if (!forwarded_for.empty()) forwarded_for += ", ";
+    forwarded_for += client.remote_address;
+
+    out.set(http::field::host, upstream.host_header);
+    out.keep_alive(false);
+    out.set("X-Forwarded-For", forwarded_for);
+    out.set("X-Forwarded-Proto", client.tls ? "https" : "http");
+    out.set("X-Forwarded-Host", client.host);
+    out.set("X-Forwarded-Port", client.server_port);
+
+    out.body() = request.body();
+    if (!out.body().empty() ||
+        request.count(http::field::content_length) > 0 ||
+        request.count(http::field::transfer_encoding) > 0)
+        out.content_length(out.body().size());
+    return out;
+}
+
+http::response<http::string_body> build_client_response(
+    http::response<http::string_body>& upstream_response,
+    bool is_head, unsigned client_version) {
+    http::response<http::string_body> out{upstream_response.result(), client_version};
+    out.result(upstream_response.result_int());
+    if (!upstream_response.reason().empty())
+        out.reason(upstream_response.reason());
+
+    auto connection_tokens = collect_connection_tokens(upstream_response);
+    for (const auto& field : upstream_response) {
+        auto name = field.name_string();
+        if (is_hop_by_hop(name, connection_tokens)) continue;
+        if (beast::iequals(name, "Server")) continue;
+        if (!is_head && beast::iequals(name, "Content-Length")) continue;
+        out.insert(name, field.value());
+    }
+
+    if (!is_head) {
+        unsigned code = out.result_int();
+        if (code != 204 && code != 205 && code != 304)
+            out.body() = std::move(upstream_response.body());
+        if (code != 204 && code != 304)
+            out.prepare_payload();
+    }
+    return out;
+}
+
+http::response<http::string_body> proxy_error(http::status status, unsigned version) {
+    http::response<http::string_body> response{status, version};
+    response.set(http::field::content_type, "text/plain");
+    response.body() = std::string(response.reason()) + "\n";
+    response.prepare_payload();
+    return response;
+}
+
+template<class Stream>
+net::awaitable<http::response<http::string_body>> exchange(
+    Stream& stream,
+    const http::request<http::string_body>& upstream_request,
+    bool is_head,
+    unsigned client_version,
+    beast::error_code& ec) {
+    auto token = net::redirect_error(net::use_awaitable, ec);
+    co_await http::async_write(stream, upstream_request, token);
+    if (ec) co_return http::response<http::string_body>{};
+
+    beast::flat_buffer buffer;
+    for (int interim = 0; interim < 8; ++interim) {
+        http::response_parser<http::string_body> parser;
+        parser.header_limit(max_response_header);
+        parser.body_limit(max_response_body);
+        if (is_head) parser.skip(true);
+        co_await http::async_read(stream, buffer, parser, token);
+        if (ec) co_return http::response<http::string_body>{};
+
+        unsigned status = parser.get().result_int();
+        if (status >= 100 && status < 200) {
+            if (status == 101) {
+                ec = http::error::bad_status;
+                co_return http::response<http::string_body>{};
+            }
+            continue;
+        }
+        auto upstream_response = parser.release();
+        co_return build_client_response(upstream_response, is_head, client_version);
+    }
+
+    ec = http::error::bad_status;
+    co_return http::response<http::string_body>{};
+}
+} // namespace
+
+ProxyUpstream parse_proxy_upstream(std::string_view url, const std::filesystem::path& ca_file) {
+    for (unsigned char c : url) {
+        if (c <= 32 || c >= 127 || c == '?' || c == '#' || c == '@')
+            throw std::runtime_error("Invalid character in upstream URL");
+    }
+
+    ProxyUpstream upstream;
+    std::string_view rest;
+    if (url.size() >= 7 && beast::iequals(url.substr(0, 7), "http://")) {
+        upstream.tls = false;
+        rest = url.substr(7);
+    } else if (url.size() >= 8 && beast::iequals(url.substr(0, 8), "https://")) {
+        upstream.tls = true;
+        rest = url.substr(8);
+    } else {
+        throw std::runtime_error("Upstream URL must start with http:// or https://");
+    }
+
+    auto slash = rest.find('/');
+    if (slash != rest.npos) {
+        if (slash + 1 != rest.size())
+            throw std::runtime_error("Upstream URL must not include a path");
+        rest = rest.substr(0, slash);
+    }
+    if (rest.empty()) throw std::runtime_error("Upstream URL is missing a host");
+
+    const unsigned default_port = upstream.tls ? 443 : 80;
+    unsigned port = default_port;
+    if (rest.front() == '[') {
+        auto close = rest.find(']');
+        if (close == rest.npos || close == 1)
+            throw std::runtime_error("Invalid IPv6 address in upstream URL");
+        auto host_part = rest.substr(1, close - 1);
+        boost::system::error_code ip_ec;
+        auto address = net::ip::make_address_v6(host_part, ip_ec);
+        if (ip_ec) throw std::runtime_error("Invalid IPv6 address in upstream URL");
+        auto trailing = rest.substr(close + 1);
+        if (!trailing.empty()) {
+            if (trailing.front() != ':')
+                throw std::runtime_error("Invalid port in upstream URL");
+            port = parse_port(trailing.substr(1));
+        }
+        upstream.host = address.to_string();
+        upstream.port = std::to_string(port);
+        upstream.host_header = "[" + upstream.host + "]";
+        if (port != default_port) upstream.host_header += ":" + upstream.port;
+    } else {
+        auto colon = rest.find(':');
+        std::string_view host_part = rest;
+        if (colon != rest.npos) {
+            host_part = rest.substr(0, colon);
+            port = parse_port(rest.substr(colon + 1));
+        }
+        upstream.host = lower(host_part);
+        if (!valid_hostname(upstream.host))
+            throw std::runtime_error("Invalid host in upstream URL");
+        upstream.port = std::to_string(port);
+        upstream.host_header = port == default_port
+            ? upstream.host
+            : upstream.host + ":" + upstream.port;
+    }
+
+    if (!upstream.tls) {
+        if (!ca_file.empty())
+            throw std::runtime_error("Upstream CA file is only valid for https:// upstreams");
+        return upstream;
+    }
+
+    upstream.tls_context = std::make_unique<ssl::context>(ssl::context::tls_client);
+    auto* context = upstream.tls_context->native_handle();
+    if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
+        throw std::runtime_error("Could not set minimum upstream TLS version");
+    SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
+    if (!ca_file.empty())
+        upstream.tls_context->load_verify_file(ca_file.string());
+    else
+        upstream.tls_context->set_default_verify_paths();
+    upstream.tls_context->set_verify_mode(ssl::verify_peer);
+    return upstream;
+}
+
+net::awaitable<http::response<http::string_body>> run_proxy(
+    const ProxyUpstream& upstream,
+    const http::request<http::string_body>& request,
+    const ProxyClient& client) {
+    const unsigned client_version = request.version();
+    const bool is_head = request.method() == http::verb::head;
+    const auto deadline = std::chrono::steady_clock::now() + proxy_timeout;
+
+    beast::error_code ec;
+    bool timed_out = false;
+    try {
+        auto executor = co_await net::this_coro::executor;
+        auto upstream_request = build_upstream_request(upstream, request, client);
+
+        tcp::resolver resolver(executor);
+        auto endpoints = co_await resolver.async_resolve(
+            upstream.host, upstream.port,
+            net::cancel_after(proxy_timeout, net::redirect_error(net::use_awaitable, ec)));
+        if (ec) {
+            timed_out = (ec == net::error::operation_aborted);
+        } else {
+            beast::tcp_stream tcp_stream(executor);
+            tcp_stream.expires_at(deadline);
+            auto token = net::redirect_error(net::use_awaitable, ec);
+            co_await tcp_stream.async_connect(endpoints, token);
+
+            if (!ec && upstream.tls) {
+                beast::ssl_stream<beast::tcp_stream> tls_stream(
+                    std::move(tcp_stream), *upstream.tls_context);
+                boost::system::error_code ip_ec;
+                net::ip::make_address(upstream.host, ip_ec);
+                if (!ip_ec) {
+                    if (X509_VERIFY_PARAM_set1_ip_asc(
+                            SSL_get0_param(tls_stream.native_handle()),
+                            upstream.host.c_str()) != 1)
+                        throw std::runtime_error("Could not configure upstream TLS IP verification");
+                } else {
+                    if (!SSL_set_tlsext_host_name(
+                            tls_stream.native_handle(), upstream.host.c_str()))
+                        throw std::runtime_error("Could not set upstream TLS SNI hostname");
+                    if (X509_VERIFY_PARAM_set1_host(
+                            SSL_get0_param(tls_stream.native_handle()),
+                            upstream.host.data(), upstream.host.size()) != 1)
+                        throw std::runtime_error("Could not configure upstream TLS hostname verification");
+                }
+                co_await tls_stream.async_handshake(ssl::stream_base::client, token);
+                if (!ec) {
+                    auto response = co_await exchange(
+                        tls_stream, upstream_request, is_head, client_version, ec);
+                    if (!ec) {
+                        beast::get_lowest_layer(tls_stream).expires_after(2s);
+                        beast::error_code ignored;
+                        co_await tls_stream.async_shutdown(
+                            net::redirect_error(net::use_awaitable, ignored));
+                        co_return response;
+                    }
+                }
+            } else if (!ec) {
+                auto response = co_await exchange(
+                    tcp_stream, upstream_request, is_head, client_version, ec);
+                if (!ec) {
+                    beast::error_code ignored;
+                    tcp_stream.socket().shutdown(tcp::socket::shutdown_both, ignored);
+                    co_return response;
+                }
+            }
+            if (ec == beast::error::timeout) timed_out = true;
+        }
+    } catch (const std::exception& failure) {
+        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                    << ": " << failure.what() << '\n';
+        co_return proxy_error(http::status::bad_gateway, client_version);
+    }
+
+    if (timed_out) {
+        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                    << ": timed out\n";
+        co_return proxy_error(http::status::gateway_timeout, client_version);
+    }
+
+    std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
+                                << ": " << ec.message() << '\n';
+    co_return proxy_error(http::status::bad_gateway, client_version);
+}

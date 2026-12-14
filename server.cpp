@@ -1,4 +1,5 @@
 #include "cgi.hpp"
+#include "proxy.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -37,6 +38,7 @@ using TlsStream = beast::ssl_stream<beast::tcp_stream>;
 struct Site {
     fs::path root;
     fs::path cgi;
+    std::unique_ptr<ProxyUpstream> proxy;
     std::unique_ptr<ssl::context> tls;
 };
 
@@ -75,6 +77,30 @@ int choose_certificate(SSL* connection, int* alert, void* data) noexcept {
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
+void configure_server_tls(Config& config, Site& site, const std::string& name,
+                          const fs::path& base, const std::string& certificate,
+                          const std::string& key) {
+    if ((certificate == "-") != (key == "-"))
+        throw std::runtime_error("A TLS site requires both a certificate and a key");
+    if (certificate == "-") return;
+    site.tls = std::make_unique<ssl::context>(ssl::context::tls_server);
+    auto* context = site.tls->native_handle();
+    if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
+        throw std::runtime_error("Could not set minimum TLS version");
+    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
+    SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
+    site.tls->use_certificate_chain_file((base / certificate).string());
+    site.tls->use_private_key_file((base / key).string(), ssl::context::pem);
+    if (SSL_CTX_check_private_key(context) != 1)
+        throw std::runtime_error("TLS certificate and key do not match");
+    SSL_CTX_set_tlsext_servername_callback(context, choose_certificate);
+    SSL_CTX_set_tlsext_servername_arg(context, &config);
+    if (!config.default_tls) {
+        config.default_tls = site.tls.get();
+        config.default_tls_name = name;
+    }
+}
+
 void load_config(Config& config, const fs::path& path) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open " + path.string());
@@ -106,26 +132,25 @@ void load_config(Config& config, const fs::path& path) {
                 if (cgi != "-") site.cgi = fs::canonical(base / cgi);
                 if (!fs::is_directory(site.root) || (!site.cgi.empty() && !fs::is_directory(site.cgi)))
                     throw std::runtime_error("Site roots must be directories");
-                if ((certificate == "-") != (key == "-"))
-                    throw std::runtime_error("A TLS site requires both a certificate and a key");
-                if (certificate != "-") {
-                    site.tls = std::make_unique<ssl::context>(ssl::context::tls_server);
-                    auto* context = site.tls->native_handle();
-                    if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
-                        throw std::runtime_error("Could not set minimum TLS version");
-                    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
-                    SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
-                    site.tls->use_certificate_chain_file((base / certificate).string());
-                    site.tls->use_private_key_file((base / key).string(), ssl::context::pem);
-                    if (SSL_CTX_check_private_key(context) != 1)
-                        throw std::runtime_error("TLS certificate and key do not match");
-                    SSL_CTX_set_tlsext_servername_callback(context, choose_certificate);
-                    SSL_CTX_set_tlsext_servername_arg(context, &config);
-                    if (!config.default_tls) {
-                        config.default_tls = site.tls.get();
-                        config.default_tls_name = name;
-                    }
+                configure_server_tls(config, site, name, base, certificate, key);
+                if (!config.sites.emplace(name, std::move(site)).second)
+                    throw std::runtime_error("Duplicate hostname");
+            } else if (directive == "proxy") {
+                std::string name, upstream, certificate, key, upstream_ca;
+                if (!(fields >> name >> std::quoted(upstream)
+                             >> std::quoted(certificate) >> std::quoted(key)))
+                    throw std::runtime_error("Expected hostname, upstream URL, certificate and key");
+                if (fields >> std::ws && !fields.eof()) {
+                    if (!(fields >> std::quoted(upstream_ca)))
+                        throw std::runtime_error("Invalid upstream CA field");
                 }
+                name = lower(name);
+                if (!hostname(name)) throw std::runtime_error("Invalid hostname");
+                Site site;
+                fs::path ca_path;
+                if (!upstream_ca.empty() && upstream_ca != "-") ca_path = base / upstream_ca;
+                site.proxy = std::make_unique<ProxyUpstream>(parse_proxy_upstream(upstream, ca_path));
+                configure_server_tls(config, site, name, base, certificate, key);
                 if (!config.sites.emplace(name, std::move(site)).second)
                     throw std::runtime_error("Duplicate hostname");
             } else {
@@ -246,40 +271,62 @@ void log_response(const Request& request, const ConnectionInfo& info, unsigned s
         << " status=" << status << '\n';
 }
 
-Response route(const Config& config, const Request& request, const ConnectionInfo& connection) {
+bool valid_proxy_target(std::string_view target, http::verb method) {
+    if (target.empty()) return false;
+    if (target.front() != '/' && !(method == http::verb::options && target == "*"))
+        return false;
+    for (unsigned char c : target)
+        if (c <= 32 || c == 127 || c == '#') return false;
+    return true;
+}
+
+net::awaitable<Response> route(
+    const Config& config, const Request& request, const ConnectionInfo& connection) {
     const auto error = [&](http::status status) { return error_response(status, request.version()); };
     auto host = host_name(request);
-    if (host.empty()) return error(http::status::bad_request);
+    if (host.empty()) co_return error(http::status::bad_request);
     auto site = config.sites.find(host);
     if (!connection.tls_name.empty() && host != connection.tls_name)
-        return error(http::status::misdirected_request);
-    if (site == config.sites.end()) return error(http::status::not_found);
+        co_return error(http::status::misdirected_request);
+    if (site == config.sites.end()) co_return error(http::status::not_found);
+
+    if (site->second.proxy) {
+        if (request.method() == http::verb::connect)
+            co_return error(http::status::method_not_allowed);
+        if (!valid_proxy_target(request.target(), request.method()))
+            co_return error(http::status::bad_request);
+        co_return co_await run_proxy(
+            *site->second.proxy, request,
+            {std::string(request[http::field::host]), connection.server_port,
+             connection.remote_address, !connection.tls_name.empty()});
+    }
 
     std::string_view target = request.target();
     auto query_start = target.find('?');
     auto path = decode_path(target.substr(0, query_start));
-    if (path.empty() || target.find('#') != target.npos) return error(http::status::bad_request);
+    if (path.empty() || target.find('#') != target.npos) co_return error(http::status::bad_request);
     auto query = query_start == target.npos ? std::string{} : std::string(target.substr(query_start + 1));
 
-    const auto& [root, cgi, tls] = site->second;
+    const auto& root = site->second.root;
+    const auto& cgi = site->second.cgi;
     constexpr std::string_view cgi_prefix = "/cgi-bin/";
     if (path.starts_with(cgi_prefix) || path == "/cgi-bin") {
         auto script = std::string_view(path).substr(std::min(path.size(), cgi_prefix.size()));
         if (cgi.empty() || script.empty() || script.find('/') != script.npos)
-            return error(http::status::not_found);
+            co_return error(http::status::not_found);
         std::error_code ec;
         auto file = fs::canonical(cgi / script, ec);
         if (ec || !beneath(cgi, file) || !fs::is_regular_file(file, ec))
-            return error(http::status::not_found);
-        return run_cgi({file, std::string(target.substr(0, query_start)), std::move(query),
-                        host, connection.server_port, connection.remote_address,
-                        !connection.tls_name.empty()}, request);
+            co_return error(http::status::not_found);
+        co_return run_cgi({file, std::string(target.substr(0, query_start)), std::move(query),
+                           host, connection.server_port, connection.remote_address,
+                           !connection.tls_name.empty()}, request);
     }
 
     if (request.method() != http::verb::get && request.method() != http::verb::head) {
         auto response = error(http::status::method_not_allowed);
         response.set(http::field::allow, "GET, HEAD");
-        return response;
+        co_return response;
     }
 
     std::error_code ec;
@@ -288,15 +335,15 @@ Response route(const Config& config, const Request& request, const ConnectionInf
     if (fs::is_directory(candidate, ec)) candidate /= "index.html";
     auto file = fs::canonical(candidate, ec);
     if (ec || !beneath(root, file) || !fs::is_regular_file(file, ec))
-        return error(http::status::not_found);
+        co_return error(http::status::not_found);
 
     FileResponse response{http::status::ok, request.version()};
     beast::error_code open_error;
     response.body().open(file.c_str(), beast::file_mode::scan, open_error);
-    if (open_error) return error(http::status::not_found);
+    if (open_error) co_return error(http::status::not_found);
     response.set(http::field::content_type, mime_type(file));
     response.content_length(response.body().size());
-    return response;
+    co_return response;
 }
 
 template<class Stream, class Body>
@@ -351,7 +398,7 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config, const Conn
         co_return;
     }
 
-    auto response = route(config, parser.get(), info);
+    auto response = co_await route(config, parser.get(), info);
     if (auto* file = std::get_if<FileResponse>(&response))
         co_await send(stream, *file, parser.get(), info);
     else
