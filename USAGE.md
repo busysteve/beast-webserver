@@ -1,0 +1,482 @@
+# Beast Webserver Usage Guide
+
+`beast-webserver` is a lightweight Linux HTTP/1.1 server written in C++20 using Boost.Asio, Boost.Beast, and OpenSSL. It supports virtual hosting over HTTP and HTTPS (with per-site SNI certificates), static file serving, CGI/1.1 script execution, and full-site HTTP/HTTPS reverse proxying.
+
+## Contents
+
+- [Requirements and Building](#requirements-and-building)
+- [Running the Server](#running-the-server)
+- [Configuration File Reference](#configuration-file-reference)
+- [Virtual Hosting and TLS (SNI)](#virtual-hosting-and-tls-sni)
+- [Static File Serving](#static-file-serving)
+- [CGI Scripts](#cgi-scripts)
+- [Reverse Proxy](#reverse-proxy)
+- [Logging and Diagnostics](#logging-and-diagnostics)
+- [HTTP Status Codes](#http-status-codes)
+- [Built-in Limits and Timeouts](#built-in-limits-and-timeouts)
+- [Production Deployment Tips](#production-deployment-tips)
+- [Known Limitations](#known-limitations)
+
+---
+
+## Requirements and Building
+
+### Dependencies
+
+- **Operating System:** Linux with glibc 2.34 or newer (required for CGI process management via `posix_spawn_file_actions_addchdir_np` and `posix_spawn_file_actions_addclosefrom_np`).
+- **Compiler:** C++20-capable compiler (GCC or Clang).
+- **CMake:** 3.20 or newer.
+- **Boost:** 1.78 or newer (headers, Boost.Asio, Boost.Beast; note that `proxy.cpp` uses `boost/asio/cancel_after.hpp`, available in Boost 1.86+).
+- **OpenSSL:** Development headers and libraries (`libssl`, `libcrypto`).
+- **Threads:** POSIX threads (`pthreads`).
+
+### Build
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+This produces the `./build/beast-webserver` executable.
+
+---
+
+## Running the Server
+
+### Command-Line Usage
+
+```sh
+./build/beast-webserver CONFIG
+```
+
+`beast-webserver` takes exactly one argument: the path to its configuration file.
+
+### Quick Start (Included Example)
+
+Start the server using the bundled example configuration:
+
+```sh
+./build/beast-webserver example/server.conf
+```
+
+On startup, the server prints each active listener to `stderr`:
+
+```text
+HTTP 127.0.0.1:8080
+```
+
+Test the example virtual hosts and CGI script from another terminal:
+
+```sh
+curl -H 'Host: alpha.test' http://127.0.0.1:8080/
+curl -H 'Host: beta.test' http://127.0.0.1:8080/
+curl -H 'Host: alpha.test' --data 'hello CGI' \
+  'http://127.0.0.1:8080/cgi-bin/echo.sh?name=example'
+```
+
+### Signals, Reloading, and Exit Codes
+
+- **Shutdown:** Send `SIGINT` (Ctrl+C) or `SIGTERM` for a clean shutdown. The server stops accepting new connections, closes all listeners, and stops and joins its worker pool.
+- **Reloading:** Configuration and TLS certificates are loaded once at startup. Restart the process to apply config changes or renewed certificates.
+- **Exit codes:**
+  - `0` — Clean shutdown after `SIGINT` or `SIGTERM`.
+  - `1` — Configuration error or startup failure (diagnostic printed to `stderr`, including `<file>:<line>: <reason>` for config errors).
+  - `2` — Invalid CLI invocation (missing or extra arguments).
+
+---
+
+## Configuration File Reference
+
+### General Syntax
+
+- One directive per line, with whitespace-separated fields.
+- Blank lines and lines whose first non-whitespace character is `#` are ignored.
+  - **Note:** Inline trailing `#` comments on directive lines are **not** supported and will cause a parse error (`Unexpected trailing field`).
+- Paths and URLs containing spaces must be enclosed in double quotes (`"..."`). Use `\"` or `\\` to escape quotes or backslashes inside quoted strings.
+- Relative file and directory paths are resolved relative to the **directory containing the config file**, not the current working directory. Absolute paths are used as-is.
+- Use `-` as a placeholder to disable optional features (CGI, TLS, or custom upstream CA).
+- At least one listener (`http` or `https`) and at least one virtual host (`site` or `proxy`) must be configured.
+- If any `https` listener is configured, at least one `site` or `proxy` must have TLS certificates configured.
+
+### Directives
+
+#### `http IP PORT`
+
+Adds a plain HTTP TCP listener.
+
+```text
+http 127.0.0.1 8080
+http 0.0.0.0 80
+http ::1 8080
+```
+
+- `IP`: IPv4 or IPv6 address literal.
+- `PORT`: Integer from `1` to `65535`.
+- Multiple `http` and `https` listeners can be configured simultaneously. Sockets are bound with `SO_REUSEADDR`.
+
+#### `https IP PORT`
+
+Adds a TLS-enabled HTTPS TCP listener.
+
+```text
+https 127.0.0.1 8443
+https 0.0.0.0 443
+https :: 443
+```
+
+- Requires at least one `site` or `proxy` directive with a valid `CERTIFICATE` and `PRIVATE_KEY`.
+
+#### `site HOST DOCUMENT_ROOT CGI_ROOT CERTIFICATE PRIVATE_KEY`
+
+Defines a virtual host serving static files and (optionally) CGI executables.
+
+```text
+# HTTP-only site with CGI enabled
+site alpha.test alpha cgi - -
+
+# HTTP-only site with CGI disabled
+site beta.test beta - - -
+
+# HTTPS-capable site with quoted paths
+site example.com "/var/www/example site" /var/www/cgi tls/fullchain.pem tls/privkey.pem
+```
+
+| Field | Description |
+| --- | --- |
+| `HOST` | Virtual host name (1–253 chars, allowed: `a-z`, `0-9`, `.`, `-`; case-insensitive, normalized to lowercase). Must be unique across all `site` and `proxy` directives. |
+| `DOCUMENT_ROOT` | Path to an existing directory containing static files. Canonicalized at startup. |
+| `CGI_ROOT` | Path to an existing directory containing CGI executables, or `-` to disable CGI. Canonicalized at startup. |
+| `CERTIFICATE` | Path to a PEM certificate chain file, or `-` for HTTP-only. |
+| `PRIVATE_KEY` | Path to a matching unencrypted PEM private key file, or `-` for HTTP-only. |
+
+> Both `CERTIFICATE` and `PRIVATE_KEY` must either be `-` or valid paths; supplying only one is a configuration error. OpenSSL verifies that the key matches the certificate at startup.
+
+#### `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]`
+
+Defines a full-site reverse proxy that forwards all requests for `HOST` to `UPSTREAM_URL`.
+
+```text
+# HTTP-only proxy to local backend
+proxy app.test http://127.0.0.1:3000 - -
+
+# IPv6 backend
+proxy ipv6.test http://[::1]:3000 - -
+
+# HTTPS frontend to HTTPS backend verified with system CA store
+proxy secure.test https://backend.internal:8443 tls/secure.pem tls/secure.key
+
+# HTTPS frontend to HTTPS backend verified with a private CA or self-signed cert
+proxy local-tls.test https://127.0.0.1:9443 tls/local.pem tls/local.key tls/upstream-ca.pem
+```
+
+| Field | Description |
+| --- | --- |
+| `HOST` | Virtual host name (same rules and uniqueness constraint as `site`). |
+| `UPSTREAM_URL` | `http://host[:port]` or `https://host[:port]` (supports DNS names, IPv4, and bracketed IPv6 like `http://[::1]:3000`). Default ports are `80` (`http`) and `443` (`https`). An optional trailing `/` is allowed, but paths, queries (`?`), fragments (`#`), and userinfo (`@`) are rejected. |
+| `CERTIFICATE` | Frontend TLS PEM certificate chain path, or `-` for HTTP-only. |
+| `PRIVATE_KEY` | Frontend TLS unencrypted PEM private key path, or `-` for HTTP-only. |
+| `UPSTREAM_CA` | Optional. For `https://` upstreams only: path to a PEM CA bundle or self-signed certificate used to verify the upstream server, or `-` (or omitted) to use the system trust store. Specifying a file for an `http://` upstream is a configuration error. |
+
+---
+
+## Virtual Hosting and TLS (SNI)
+
+### Host Selection
+
+- Every HTTP request must contain **exactly one** `Host` header; missing or duplicate `Host` headers return `400 Bad Request`.
+- An optional `:PORT` suffix on the `Host` header is stripped before lookup, and the hostname is lowercased.
+- Requests for an unconfigured hostname return `404 Not Found`.
+- Note: Bracketed IPv6 addresses in the HTTP `Host` header (e.g., `Host: [::1]`) are not accepted as virtual hostnames (`400 Bad Request`). Use a DNS hostname in `Host`.
+
+### TLS and SNI Behavior
+
+- **Minimum TLS version:** TLS 1.2 (`TLS1_2_VERSION`).
+- **Session resumption:** TLS session tickets and server-side session caching are disabled.
+- **SNI matching:** During the TLS handshake, the server selects the certificate matching the client's SNI hostname (case-insensitive).
+  - If the client sends an SNI hostname that does not match any TLS-configured `site` or `proxy`, the server terminates the handshake with a fatal TLS `unrecognized_name` alert.
+  - If the client omits SNI, the server presents the **first** TLS certificate configured in the config file and associates the connection with that site's hostname.
+- **Host / SNI consistency:** After the TLS handshake, the HTTP `Host` header must match the TLS-selected site name; otherwise the server responds with `421 Misdirected Request`.
+- **HTTP and HTTPS listeners together:** A TLS-configured site can still be served over any configured `http` listener (there is no automatic HTTP-to-HTTPS redirect). An HTTP-only site (`- -`) cannot be served over an `https` listener.
+
+### Local Self-Signed TLS Setup Example
+
+Generate test certificates for `alpha.test` and `beta.test`:
+
+```sh
+mkdir -p example/tls
+for name in alpha beta; do
+  openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 \
+    -subj "/CN=$name.test" -addext "subjectAltName=DNS:$name.test" \
+    -keyout "example/tls/$name.key" -out "example/tls/$name.pem"
+done
+```
+
+Configure `example/server.conf`:
+
+```text
+http 127.0.0.1 8080
+https 127.0.0.1 8443
+site alpha.test alpha cgi tls/alpha.pem tls/alpha.key
+site beta.test beta - tls/beta.pem tls/beta.key
+```
+
+Restart the server and test both sites over HTTPS:
+
+```sh
+curl --noproxy '*' --resolve alpha.test:8443:127.0.0.1 \
+  --cacert example/tls/alpha.pem https://alpha.test:8443/
+curl --noproxy '*' --resolve beta.test:8443:127.0.0.1 \
+  --cacert example/tls/beta.pem https://beta.test:8443/
+```
+
+---
+
+## Static File Serving
+
+- **Allowed methods:** `GET` and `HEAD`. Any other HTTP method returns `405 Method Not Allowed` with `Allow: GET, HEAD`.
+- **Path validation:**
+  - The request target path must begin with `/`.
+  - Percent-encoded characters (`%XX`) are decoded; malformed escapes return `400 Bad Request`.
+  - Paths containing control characters, backslashes (`\`), `#`, or `.` / `..` segments are rejected with `400 Bad Request`.
+- **Directory index:** Requests resolving to a directory automatically look for `index.html` inside that directory. Directory listings are not generated.
+- **Symlink containment:** Resolved paths are canonicalized and verified to reside strictly beneath the site's canonical `DOCUMENT_ROOT`. Symlinks pointing outside `DOCUMENT_ROOT`, non-regular files, and unreadable files return `404 Not Found`.
+
+### Built-in Content Types
+
+File extensions are matched case-insensitively:
+
+| Extension(s) | `Content-Type` |
+| --- | --- |
+| `.html`, `.htm` | `text/html` |
+| `.css` | `text/css; charset=utf-8` |
+| `.js` | `text/javascript; charset=utf-8` |
+| `.json` | `application/json` |
+| `.txt` | `text/plain; charset=utf-8` |
+| `.svg` | `image/svg+xml` |
+| `.png` | `image/png` |
+| `.jpg`, `.jpeg` | `image/jpeg` |
+| `.gif` | `image/gif` |
+| `.webp` | `image/webp` |
+| `.ico` | `image/x-icon` |
+| `.pdf` | `application/pdf` |
+| `.wasm` | `application/wasm` |
+| `.mp3` | `audio/mpeg; charset=utf-8` |
+| *(all others)* | `application/octet-stream` |
+
+---
+
+## CGI Scripts
+
+### Routing and Execution Rules
+
+- Requests matching `/cgi-bin/NAME` execute `NAME` inside the site's `CGI_ROOT` directory.
+- Only a **single filename** directly under `CGI_ROOT` is allowed (no subdirectories and no `PATH_INFO` suffix). Requests to `/cgi-bin`, `/cgi-bin/`, `/cgi-bin/a/b`, sites with `CGI_ROOT` set to `-`, or symlinks escaping `CGI_ROOT` return `404 Not Found`.
+- Any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, etc.) is forwarded to CGI scripts.
+- Scripts are executed directly via `posix_spawn` (no shell wrapper):
+  - Scripts must have executable permission (`chmod +x`) and a valid `#!` shebang (or be compiled binaries).
+  - Working directory is set to `CGI_ROOT`.
+  - The request body is written to a temporary file and passed to the executable on `stdin`.
+  - `stdout` is captured as the CGI response; `stderr` is inherited from the server process and appears on the server's `stderr`.
+  - All file descriptors `>= 3` are closed before exec, and the child runs in its own process group so the entire process tree is terminated (`SIGKILL`) on timeout or error.
+
+### Environment Variables Passed to CGI
+
+The server starts CGI processes with a clean environment (the server's own environment is not inherited):
+
+| Variable | Value |
+| --- | --- |
+| `PATH` | `/usr/bin:/bin` |
+| `GATEWAY_INTERFACE` | `CGI/1.1` |
+| `SERVER_SOFTWARE` | `beast-webserver` |
+| `SERVER_PROTOCOL` | `HTTP/1.0` or `HTTP/1.1` |
+| `REQUEST_METHOD` | Request HTTP method (e.g., `GET`, `POST`) |
+| `SCRIPT_NAME` | Raw request path before `?` (e.g., `/cgi-bin/echo.sh`) |
+| `SCRIPT_FILENAME` | Canonical filesystem path to the executable |
+| `QUERY_STRING` | Raw query string after `?` (empty if none) |
+| `REQUEST_URI` | Full raw request target including query string |
+| `SERVER_NAME` | Lowercased virtual host name |
+| `SERVER_PORT` | Local listener port |
+| `REMOTE_ADDR` | Client IP address |
+| `CONTENT_LENGTH` | Byte length of the request body (`0` if empty) |
+| `CONTENT_TYPE` | Value of the request `Content-Type` header (empty if absent) |
+| `HTTP_HOST` | Value of the request `Host` header |
+| `HTTPS` | `on` (set **only** for HTTPS requests) |
+| `HTTP_ACCEPT` | Value of `Accept` header (set only if present) |
+| `HTTP_COOKIE` | Value of `Cookie` header (set only if present) |
+| `HTTP_USER_AGENT` | Value of `User-Agent` header (set only if present) |
+
+> Other request headers (such as `Authorization` or custom `X-*` headers) are not passed to CGI processes.
+
+### CGI Output Format
+
+A CGI program must write HTTP response headers to `stdout`, followed by a blank line (`\r\n\r\n` or `\n\n`), followed by the response body:
+
+```sh
+#!/bin/sh
+printf 'Status: 201 Created\r\n'
+printf 'Content-Type: text/plain; charset=utf-8\r\n'
+printf 'Set-Cookie: a=1; Path=/\r\n'
+printf 'Set-Cookie: b=2; Path=/\r\n'
+printf '\r\n'
+printf 'Created!\n'
+```
+
+- **`Status` header:** Optional. Format is `NNN` or `NNN Reason` (`200`–`599`). Only one `Status` header may be emitted.
+- **`Location` header:** If `Location` is emitted without `Status`, the response status defaults to `302 Found`. Otherwise the default status is `200 OK`.
+- **Repeated headers:** Multiple headers with the same name (e.g., `Set-Cookie`) are preserved.
+- **Ignored headers:** `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, and `Server` are stripped from CGI output; `Content-Length` is computed automatically (omitted for `204` and `304`, and bodies are omitted for `204`, `205`, and `304`).
+- **Exit status & errors:** The CGI program must exit with status `0`. A non-zero exit code, signal termination, invalid/oversized headers (> 16 KiB), or output exceeding 8 MiB returns `502 Bad Gateway`. Exceeding the 10-second execution timeout returns `504 Gateway Timeout`.
+
+---
+
+## Reverse Proxy
+
+### Request Forwarding
+
+- Forwards all requests for a `proxy` host to `UPSTREAM_URL` over HTTP/1.1 with `Connection: close`.
+- Preserves the original HTTP method, request target, query string, and request body.
+  - `CONNECT` is rejected with `405 Method Not Allowed`.
+  - Request targets must start with `/` (or be `*` for `OPTIONS`) and must not contain whitespace, control characters, or `#` (`400 Bad Request`).
+- **Header transformations (client → upstream):**
+  - `Host` is set to the upstream authority (`host` or `host:port` when non-default; bracketed for IPv6).
+  - Hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, plus any headers named in the request's `Connection` header) and `Expect` are stripped.
+  - `X-Forwarded-For`: Appends the client's IP address to any incoming `X-Forwarded-For` values.
+  - `X-Forwarded-Proto`: Set to `http` or `https` (replaces any incoming value).
+  - `X-Forwarded-Host`: Set to the client's original `Host` header value (replaces any incoming value).
+  - `X-Forwarded-Port`: Set to the local listener port (replaces any incoming value).
+  - `Content-Length`: Set to the buffered body length when a body, `Content-Length`, or `Transfer-Encoding` was sent.
+
+### Response Forwarding
+
+- Buffers the upstream response (headers up to 64 KiB, body up to 8 MiB) before sending it to the client.
+- Preserves status code, reason phrase, and repeated response headers.
+- Strips hop-by-hop headers (including those listed in the upstream `Connection` header) and replaces `Server` with `beast-webserver`.
+- Skips up to 8 interim `1xx` responses (e.g., `100 Continue`, `103 Early Hints`). `101 Switching Protocols` (WebSockets/upgrades) is not supported and returns `502 Bad Gateway`.
+- For `HEAD` requests, preserves the upstream `Content-Length` without sending a body. For `204`, `205`, and `304`, no body is sent.
+
+### Upstream TLS Verification (`https://` Upstreams)
+
+- Requires TLS 1.2 or newer and enforces peer certificate verification (`ssl::verify_peer`).
+- **DNS hostnames:** Sends SNI matching the upstream hostname and verifies the certificate's DNS SAN/CN.
+- **IP literals (IPv4/IPv6):** Verifies the certificate's IP SAN without sending SNI.
+- **Trust store:** Uses `UPSTREAM_CA` when specified; otherwise uses the system default CA store.
+
+### Proxy Errors and Timeouts
+
+- The entire upstream operation (DNS lookup, TCP connect, TLS handshake, request write, and response read) shares a single **15-second** deadline.
+- Timeout returns `504 Gateway Timeout`.
+- DNS failures, refused connections, TLS verification failures, invalid upstream responses, or responses exceeding size limits return `502 Bad Gateway`.
+
+---
+
+## Logging and Diagnostics
+
+All log output is written to `stderr`.
+
+### Access Log Format
+
+One line is logged per completed HTTP response:
+
+```text
+2026-12-14T18:30:05Z client=127.0.0.1 protocol=http host="alpha.test" method="GET" path="/cgi-bin/echo.sh" status=200
+```
+
+- Timestamp is UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+- Query strings are stripped from `path` before logging.
+- Control and non-ASCII characters in `host`, `method`, and `path` are replaced with `?`; fields longer than 512 bytes are truncated with `...`; empty values are logged as `-`.
+
+### Error Logs
+
+Operational diagnostics are also written to `stderr`:
+
+- Listener startup: `HTTP <ip>:<port>` / `HTTPS <ip>:<port>`
+- Accept errors (retried after 1 second): `Accept: <message>`
+- Proxy errors: `Proxy <host>:<port>: <message>` or `Proxy <host>:<port>: timed out`
+- Unexpected session/worker exceptions: `Session: <message>`, `Worker: <message>`
+- CGI script `stderr` output passes through directly to the server's `stderr`.
+
+---
+
+## HTTP Status Codes
+
+Status codes generated directly by `beast-webserver` (in addition to codes returned by CGI scripts or proxied upstreams):
+
+| Status | Cause |
+| --- | --- |
+| `100 Continue` | Interim response sent when an HTTP/1.1 client sends `Expect: 100-continue`. |
+| `200 OK` | Static file served (or default CGI status). |
+| `302 Found` | Default CGI status when `Location` is set without `Status`. |
+| `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
+| `404 Not Found` | Unknown `Host`, missing static file/directory `index.html`, symlink escaping root, disabled CGI, or missing CGI executable. |
+| `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (includes `Allow: GET, HEAD`), or `CONNECT` request to a reverse proxy. |
+| `413 Payload Too Large` | Request body exceeds 1 MiB. |
+| `417 Expectation Failed` | Unsupported `Expect` header value or `Expect` sent with HTTP/1.0. |
+| `421 Misdirected Request` | HTTP `Host` header on an HTTPS connection does not match the SNI-selected site. |
+| `431 Request Header Fields Too Large` | Request headers exceed 16 KiB. |
+| `502 Bad Gateway` | CGI failure (non-zero exit, invalid headers, output > 8 MiB) or upstream proxy error (DNS/connect/TLS/protocol/size-limit failure, or `101` upgrade). |
+| `504 Gateway Timeout` | CGI execution exceeded 10 seconds, or reverse proxy upstream exceeded 15 seconds. |
+
+---
+
+## Built-in Limits and Timeouts
+
+These values are compiled into the server and are not currently configurable at runtime:
+
+| Setting | Value |
+| --- | --- |
+| Worker threads | `8` |
+| Max concurrent connections | `32` (excess connections are immediately closed) |
+| Persistent connections (keep-alive) | Disabled (`Connection: close` after every request) |
+| Client request header size limit | `16 KiB` |
+| Client request body size limit | `1 MiB` |
+| Client TLS handshake timeout | `15 s` |
+| Client request read timeout | `15 s` |
+| Client response write timeout | `15 s` |
+| TLS shutdown timeout (client & upstream) | `2 s` |
+| CGI execution timeout | `10 s` |
+| CGI stdout total limit | `8 MiB` |
+| CGI response header block limit | `16 KiB` |
+| Reverse proxy total upstream timeout | `15 s` |
+| Reverse proxy upstream response header limit | `64 KiB` |
+| Reverse proxy upstream response body limit | `8 MiB` |
+| Reverse proxy max skipped `1xx` responses | `8` |
+| Access log field max length | `512 bytes` |
+
+---
+
+## Production Deployment Tips
+
+- **Least privilege:** Run `beast-webserver` as a dedicated unprivileged user. To bind privileged ports (`80`/`443`) without running as root, grant `CAP_NET_BIND_SERVICE` via systemd (`AmbientCapabilities=CAP_NET_BIND_SERVICE`).
+- **Isolate secrets and CGI:** Keep TLS private keys (`chmod 600`) and `CGI_ROOT` directories outside every `DOCUMENT_ROOT`. Keep site directories and their parent directories owned by trusted accounts.
+- **Trusted CGI only:** CGI executables inherit the server's user account and permissions.
+- **Example systemd unit:**
+
+```ini
+[Unit]
+Description=Beast Webserver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+ExecStart=/usr/local/bin/beast-webserver /etc/beast-webserver/server.conf
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+---
+
+## Known Limitations
+
+- **HTTP/1.1 only, no keep-alive:** One request per TCP/TLS connection; HTTP/2 and HTTP/3 are not supported.
+- **No WebSockets / protocol upgrades:** Upstream `101 Switching Protocols` responses fail with `502 Bad Gateway`.
+- **Buffered proxy & CGI responses:** Responses larger than 8 MiB or long-lived streams (e.g., SSE) are not supported. Static files are streamed directly via `file_body` without the 8 MiB cap.
+- **No automatic HTTP → HTTPS redirect:** Configure redirection externally or handle it in an upstream/CGI handler if needed.
+- **No live reload:** Updating the config file or renewing TLS certificates requires restarting the server.
