@@ -54,6 +54,34 @@ unsigned parse_port(std::string_view text) {
     return port;
 }
 
+int hex_digit(char c) {
+    constexpr std::string_view digits = "0123456789abcdefABCDEF";
+    auto index = digits.find(c);
+    if (index == digits.npos) return -1;
+    return static_cast<int>(index >= 16 ? index - 6 : index);
+}
+
+bool valid_upstream_path(std::string_view path) {
+    if (path.empty() || path.front() != '/') return false;
+    if (path.find("//") != path.npos) return false;
+    std::string decoded;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        unsigned char c = path[i];
+        if (c == '%') {
+            if (path.size() - i < 3) return false;
+            int high = hex_digit(path[i + 1]), low = hex_digit(path[i + 2]);
+            if (high < 0 || low < 0) return false;
+            c = static_cast<unsigned char>(16 * high + low);
+            i += 2;
+        }
+        if (c < 32 || c == 127 || c == '\\') return false;
+        decoded += static_cast<char>(c);
+    }
+    for (const auto& part : std::filesystem::path(decoded))
+        if (part == "." || part == "..") return false;
+    return true;
+}
+
 std::string_view trim_ows(std::string_view value) {
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
         value.remove_prefix(1);
@@ -99,7 +127,7 @@ http::request<http::string_body> build_upstream_request(
         out.method(request.method());
     else
         out.method_string(request.method_string());
-    out.target(request.target());
+    out.target(client.target.empty() ? request.target() : beast::string_view(client.target));
     out.version(11);
 
     auto connection_tokens = collect_connection_tokens(request);
@@ -215,7 +243,8 @@ net::awaitable<http::response<http::string_body>> exchange(
 }
 } // namespace
 
-ProxyUpstream parse_proxy_upstream(std::string_view url, const std::filesystem::path& ca_file) {
+ProxyUpstream parse_proxy_upstream(
+    std::string_view url, const std::filesystem::path& ca_file, bool allow_path) {
     for (unsigned char c : url) {
         if (c <= 32 || c >= 127 || c == '?' || c == '#' || c == '@')
             throw std::runtime_error("Invalid character in upstream URL");
@@ -235,8 +264,15 @@ ProxyUpstream parse_proxy_upstream(std::string_view url, const std::filesystem::
 
     auto slash = rest.find('/');
     if (slash != rest.npos) {
-        if (slash + 1 != rest.size())
-            throw std::runtime_error("Upstream URL must not include a path");
+        auto path_part = rest.substr(slash);
+        if (!allow_path) {
+            if (path_part.size() != 1)
+                throw std::runtime_error("Upstream URL must not include a path");
+        } else {
+            if (!valid_upstream_path(path_part))
+                throw std::runtime_error("Invalid path in upstream URL");
+            upstream.base_path = std::string(path_part);
+        }
         rest = rest.substr(0, slash);
     }
     if (rest.empty()) throw std::runtime_error("Upstream URL is missing a host");

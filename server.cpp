@@ -35,10 +35,17 @@ using FileResponse = http::response<http::file_body>;
 using Response = std::variant<TextResponse, FileResponse>;
 using TlsStream = beast::ssl_stream<beast::tcp_stream>;
 
+struct ProxyRoute {
+    std::string prefix;
+    std::vector<std::string> segments;
+    std::unique_ptr<ProxyUpstream> upstream;
+};
+
 struct Site {
     fs::path root;
     fs::path cgi;
     std::unique_ptr<ProxyUpstream> proxy;
+    std::vector<ProxyRoute> routes;
     std::unique_ptr<ssl::context> tls;
 };
 
@@ -101,10 +108,40 @@ void configure_server_tls(Config& config, Site& site, const std::string& name,
     }
 }
 
+std::string parse_route_prefix(std::string_view raw, std::vector<std::string>& segments) {
+    if (raw.empty() || raw.front() != '/')
+        throw std::runtime_error("Route URI prefix must start with /");
+    if (raw.find("//") != raw.npos)
+        throw std::runtime_error("Invalid segment in route URI prefix");
+    for (unsigned char c : raw) {
+        if (c < 32 || c == 127 || c == '\\' || c == '?' || c == '#' || c == '%')
+            throw std::runtime_error("Invalid character in route URI prefix");
+    }
+    if (raw.size() > 1 && raw.back() == '/') raw.remove_suffix(1);
+    if (raw == "/") return "/";
+    std::size_t pos = 1;
+    while (pos <= raw.size()) {
+        auto end = raw.find('/', pos);
+        auto segment = raw.substr(pos, end == raw.npos ? raw.npos : end - pos);
+        if (segment.empty() || segment == "." || segment == "..")
+            throw std::runtime_error("Invalid segment in route URI prefix");
+        segments.emplace_back(segment);
+        if (end == raw.npos) break;
+        pos = end + 1;
+    }
+    return std::string(raw);
+}
+
 void load_config(Config& config, const fs::path& path) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open " + path.string());
     auto base = fs::absolute(path).parent_path();
+    struct PendingRoute {
+        unsigned line;
+        std::string host;
+        ProxyRoute route;
+    };
+    std::vector<PendingRoute> pending_routes;
     std::string line;
     unsigned number = 0;
     while (std::getline(input, line)) {
@@ -153,6 +190,26 @@ void load_config(Config& config, const fs::path& path) {
                 configure_server_tls(config, site, name, base, certificate, key);
                 if (!config.sites.emplace(name, std::move(site)).second)
                     throw std::runtime_error("Duplicate hostname");
+            } else if (directive == "route") {
+                std::string name, prefix, upstream, upstream_ca;
+                if (!(fields >> name >> std::quoted(prefix) >> std::quoted(upstream)))
+                    throw std::runtime_error("Expected hostname, URI prefix and upstream URL");
+                if (fields >> std::ws && !fields.eof()) {
+                    if (!(fields >> std::quoted(upstream_ca)))
+                        throw std::runtime_error("Invalid upstream CA field");
+                }
+                name = lower(name);
+                if (!hostname(name)) throw std::runtime_error("Invalid hostname");
+                std::vector<std::string> segments;
+                auto normalized_prefix = parse_route_prefix(prefix, segments);
+                fs::path ca_path;
+                if (!upstream_ca.empty() && upstream_ca != "-") ca_path = base / upstream_ca;
+                ProxyRoute entry{
+                    std::move(normalized_prefix),
+                    std::move(segments),
+                    std::make_unique<ProxyUpstream>(parse_proxy_upstream(upstream, ca_path, true))
+                };
+                pending_routes.push_back({number, std::move(name), std::move(entry)});
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -161,6 +218,30 @@ void load_config(Config& config, const fs::path& path) {
         } catch (const std::exception& error) {
             throw std::runtime_error(path.string() + ":" + std::to_string(number) + ": " + error.what());
         }
+    }
+    for (auto& pending : pending_routes) {
+        auto site = config.sites.find(pending.host);
+        if (site == config.sites.end())
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Route references unknown host " + pending.host);
+        auto& routes = site->second.routes;
+        auto duplicate = std::any_of(routes.begin(), routes.end(), [&](const ProxyRoute& existing) {
+            return existing.prefix == pending.route.prefix;
+        });
+        if (duplicate)
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Duplicate route prefix " + pending.route.prefix);
+        routes.push_back(std::move(pending.route));
+    }
+    for (auto& [name, site] : config.sites) {
+        std::sort(site.routes.begin(), site.routes.end(),
+                  [](const ProxyRoute& a, const ProxyRoute& b) {
+                      if (a.segments.size() != b.segments.size())
+                          return a.segments.size() > b.segments.size();
+                      return a.prefix.size() > b.prefix.size();
+                  });
     }
     if (config.sites.empty() || config.listeners.empty())
         throw std::runtime_error("Configure at least one site and listener");
@@ -280,6 +361,54 @@ bool valid_proxy_target(std::string_view target, http::verb method) {
     return true;
 }
 
+std::string decode_segment(std::string_view raw) {
+    std::string decoded;
+    decoded.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = raw[i];
+        if (c == '%' && raw.size() - i >= 3) {
+            int high = hex_digit(raw[i + 1]), low = hex_digit(raw[i + 2]);
+            if (high >= 0 && low >= 0) {
+                c = static_cast<unsigned char>(16 * high + low);
+                i += 2;
+            }
+        }
+        decoded += static_cast<char>(c);
+    }
+    return decoded;
+}
+
+bool match_route_prefix(std::string_view raw_path, const ProxyRoute& entry,
+                        std::string_view& suffix) {
+    if (entry.segments.empty()) {
+        suffix = raw_path;
+        return true;
+    }
+    std::size_t pos = 0;
+    for (const auto& expected : entry.segments) {
+        if (pos >= raw_path.size() || raw_path[pos] != '/') return false;
+        ++pos;
+        auto end = raw_path.find('/', pos);
+        if (end == raw_path.npos) end = raw_path.size();
+        if (decode_segment(raw_path.substr(pos, end - pos)) != expected) return false;
+        pos = end;
+    }
+    suffix = raw_path.substr(pos);
+    return true;
+}
+
+std::string build_route_target(const ProxyUpstream& upstream, std::string_view raw_target,
+                               std::string_view suffix, std::string_view raw_query) {
+    if (upstream.base_path.empty()) return std::string(raw_target);
+    std::string target = upstream.base_path;
+    if (target.ends_with('/') && suffix.starts_with('/'))
+        target.append(suffix.substr(1));
+    else
+        target.append(suffix);
+    target.append(raw_query);
+    return target;
+}
+
 net::awaitable<Response> route(
     const Config& config, const Request& request, const ConnectionInfo& connection) {
     const auto error = [&](http::status status) { return error_response(status, request.version()); };
@@ -290,15 +419,45 @@ net::awaitable<Response> route(
         co_return error(http::status::misdirected_request);
     if (site == config.sites.end()) co_return error(http::status::not_found);
 
+    if (request.method() == http::verb::connect && site->second.proxy)
+        co_return error(http::status::method_not_allowed);
+
+    if (!site->second.routes.empty() &&
+        !(site->second.proxy && request.method() == http::verb::options && request.target() == "*")) {
+        std::string_view raw_target = request.target();
+        auto query_start = raw_target.find('?');
+        auto raw_path = raw_target.substr(0, query_start);
+        auto decoded = decode_path(raw_path);
+        if (decoded.empty() || raw_target.find('#') != raw_target.npos)
+            co_return error(http::status::bad_request);
+
+        for (const auto& entry : site->second.routes) {
+            std::string_view suffix;
+            if (match_route_prefix(raw_path, entry, suffix)) {
+                if (request.method() == http::verb::connect)
+                    co_return error(http::status::method_not_allowed);
+                if (!valid_proxy_target(raw_target, request.method()))
+                    co_return error(http::status::bad_request);
+                auto raw_query = query_start == raw_target.npos
+                    ? std::string_view{} : raw_target.substr(query_start);
+                auto upstream_target = build_route_target(
+                    *entry.upstream, raw_target, suffix, raw_query);
+                co_return co_await run_proxy(
+                    *entry.upstream, request,
+                    {std::string(request[http::field::host]), connection.server_port,
+                     connection.remote_address, !connection.tls_name.empty(),
+                     std::move(upstream_target)});
+            }
+        }
+    }
+
     if (site->second.proxy) {
-        if (request.method() == http::verb::connect)
-            co_return error(http::status::method_not_allowed);
         if (!valid_proxy_target(request.target(), request.method()))
             co_return error(http::status::bad_request);
         co_return co_await run_proxy(
             *site->second.proxy, request,
             {std::string(request[http::field::host]), connection.server_port,
-             connection.remote_address, !connection.tls_name.empty()});
+             connection.remote_address, !connection.tls_name.empty(), {}});
     }
 
     std::string_view target = request.target();

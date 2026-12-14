@@ -1,6 +1,6 @@
 # Beast Webserver Usage Guide
 
-`beast-webserver` is a lightweight Linux HTTP/1.1 server written in C++20 using Boost.Asio, Boost.Beast, and OpenSSL. It supports virtual hosting over HTTP and HTTPS (with per-site SNI certificates), static file serving, CGI/1.1 script execution, and full-site HTTP/HTTPS reverse proxying.
+`beast-webserver` is a lightweight Linux HTTP/1.1 server written in C++20 using Boost.Asio, Boost.Beast, and OpenSSL. It supports virtual hosting over HTTP and HTTPS (with per-site SNI certificates), static file serving, CGI/1.1 script execution, and full-site or per-URI HTTP/HTTPS reverse proxying.
 
 ## Contents
 
@@ -177,6 +177,31 @@ proxy local-tls.test https://127.0.0.1:9443 tls/local.pem tls/local.key tls/upst
 | `PRIVATE_KEY` | Frontend TLS unencrypted PEM private key path, or `-` for HTTP-only. |
 | `UPSTREAM_CA` | Optional. For `https://` upstreams only: path to a PEM CA bundle or self-signed certificate used to verify the upstream server, or `-` (or omitted) to use the system trust store. Specifying a file for an `http://` upstream is a configuration error. |
 
+#### `route HOST URI_PREFIX UPSTREAM_URL [UPSTREAM_CA]`
+
+Routes requests matching `URI_PREFIX` on an existing `site` (or `proxy`) host to another HTTP or HTTPS upstream server. Multiple `route` directives may be attached to the same host, and `route` lines may appear before or after the host's `site`/`proxy` directive.
+
+```text
+# Preserve full request path (/api/users -> /api/users)
+route alpha.test /api http://127.0.0.1:3000
+
+# Strip matched prefix (/app/users -> /users, /app -> /)
+route alpha.test /app http://127.0.0.1:4000/
+
+# Rewrite matched prefix to a new upstream base path (/old/users -> /v2/users)
+route alpha.test /old http://127.0.0.1:4000/v2
+
+# HTTPS upstream verified with a private CA or self-signed certificate
+route alpha.test /secure https://127.0.0.1:9443/backend tls/upstream-ca.pem
+```
+
+| Field | Description |
+| --- | --- |
+| `HOST` | Must match a configured `site` or `proxy` hostname (case-insensitive). |
+| `URI_PREFIX` | URI prefix beginning with `/` (no `//`, `.`, `..`, `\`, `?`, `#`, or `%`). A trailing `/` on a non-root prefix (e.g. `/api/`) is normalized to `/api`. Must be unique per host after normalization. |
+| `UPSTREAM_URL` | `http://host[:port][/base_path]` or `https://host[:port][/base_path]` (supports DNS names, IPv4, and bracketed IPv6). When no path is present, the original request path is forwarded unchanged. When a path is present (such as `/` or `/v2`), the matched `URI_PREFIX` is replaced with that path. |
+| `UPSTREAM_CA` | Optional. Same as `proxy`: PEM CA bundle or self-signed cert for `https://` upstreams (`-` or omitted uses the system trust store). |
+
 ---
 
 ## Virtual Hosting and TLS (SNI)
@@ -331,9 +356,22 @@ printf 'Created!\n'
 
 ## Reverse Proxy
 
+### Per-URI Routes (`route`)
+
+- **Matching and precedence:** `route` entries are checked before `/cgi-bin/`, static files, and any fallback full-site `proxy` on the same host.
+  - Matching occurs on **full path segment boundaries**: `/api` matches `/api`, `/api/`, and `/api/users`, but does **not** match `/apiv2`.
+  - When multiple routes match, the **longest prefix** (most path segments) wins (e.g., `/api/v2` takes precedence over `/api`).
+  - Request paths are validated first (`decode_path`), rejecting malformed percent-encoding, `.`, `..`, `\`, `#`, and control characters with `400 Bad Request`.
+- **Path forwarding and rewriting:**
+  - **No path in `UPSTREAM_URL`** (e.g. `http://127.0.0.1:3000`): preserves the original request target and query string verbatim.
+  - **Root path `/` in `UPSTREAM_URL`** (e.g. `http://127.0.0.1:3000/`): strips the matched `URI_PREFIX` (`/api` → `/`, `/api/` → `/`, `/api/users?a=1` → `/users?a=1`).
+  - **Custom base path in `UPSTREAM_URL`** (e.g. `http://127.0.0.1:3000/v2` or `http://127.0.0.1:3000/v2/`): replaces the matched `URI_PREFIX` with the base path without introducing double slashes (`/api` → `/v2` or `/v2/`, `/api/users?a=1` → `/v2/users?a=1`).
+  - Percent-encoding in the unmatched suffix and query string is preserved verbatim.
+- All forwarded requests share the same header rewriting, TLS verification, limits, and error handling as full-site `proxy` entries.
+
 ### Request Forwarding
 
-- Forwards all requests for a `proxy` host to `UPSTREAM_URL` over HTTP/1.1 with `Connection: close`.
+- Forwards requests for a `proxy` host (or matched `route`) to `UPSTREAM_URL` over HTTP/1.1 with `Connection: close`.
 - Preserves the original HTTP method, request target, query string, and request body.
   - `CONNECT` is rejected with `405 Method Not Allowed`.
   - Request targets must start with `/` (or be `*` for `OPTIONS`) and must not contain whitespace, control characters, or `#` (`400 Bad Request`).

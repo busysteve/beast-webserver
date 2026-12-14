@@ -25,7 +25,7 @@ curl -H 'Host: alpha.test' --data 'hello CGI' \
 
 Each `http IP PORT` or `https IP PORT` line adds a listener. Each
 `site HOST DOCUMENT_ROOT CGI_ROOT CERTIFICATE PRIVATE_KEY` line defines a
-virtual host, and each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line defines a full-site reverse proxy. Paths are relative to the config file unless absolute. Double-quote paths that contain spaces. Use `-` to disable CGI or for both TLS fields on an HTTP-only site or proxy. Lines beginning with `#` are comments.
+virtual host, each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line defines a full-site reverse proxy, and each `route HOST URI_PREFIX UPSTREAM_URL [UPSTREAM_CA]` line routes a URI prefix on an existing host to an upstream server. Paths are relative to the config file unless absolute. Double-quote paths that contain spaces. Use `-` to disable CGI or for both TLS fields on an HTTP-only site or proxy. Lines beginning with `#` are comments.
 
 For a local TLS demo, generate separate self-signed certificates from the project directory.
 
@@ -62,10 +62,16 @@ Use the certificate chain and matching unencrypted PEM private key from your cer
 
 Each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line forwards all requests for `HOST` to `UPSTREAM_URL` (`http://host[:port]` or `https://host[:port]`, including bracketed IPv6 literals such as `http://[::1]:3000`). Hostnames must be unique across `site` and `proxy` entries.
 
+Each `route HOST URI_PREFIX UPSTREAM_URL [UPSTREAM_CA]` line routes requests under `URI_PREFIX` (matched on path segment boundaries, longest prefix wins) on an existing `site` or `proxy` host to `UPSTREAM_URL`. When `UPSTREAM_URL` has no path, the original request path is preserved (e.g. `/api/users` -> `/api/users`). When `UPSTREAM_URL` includes a path (such as `/` or `/v2`), the matched prefix is replaced by that path (e.g. `http://127.0.0.1:3000/` forwards `/api/users` as `/users`, and `http://127.0.0.1:3000/v2` forwards `/api/users` as `/v2/users`).
+
 ```text
 proxy app.test http://127.0.0.1:3000 - -
 proxy secure.test https://backend.internal:8443 tls/secure.pem tls/secure.key
 proxy local-tls.test https://127.0.0.1:9443 tls/local.pem tls/local.key tls/upstream-ca.pem
+
+route alpha.test /api http://127.0.0.1:3000
+route alpha.test /app http://127.0.0.1:4000/
+route alpha.test /v2 https://127.0.0.1:9443/api tls/upstream-ca.pem
 ```
 
 The proxy forwards HTTP/1.1 requests with the original method, request target, query string, and body, sets `Host` to the upstream authority, strips hop-by-hop headers (including those listed in `Connection`), and sets `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Port`.

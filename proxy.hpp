@@ -13,6 +13,7 @@ struct ProxyUpstream {
     std::string host;
     std::string port;
     std::string host_header;
+    std::string base_path;
     std::unique_ptr<boost::asio::ssl::context> tls_context;
 };
 
@@ -21,10 +22,12 @@ struct ProxyClient {
     std::string server_port;
     std::string remote_address;
     bool tls = false;
+    std::string target;
 };
 
 ProxyUpstream parse_proxy_upstream(
-    std::string_view url, const std::filesystem::path& ca_file = {});
+    std::string_view url, const std::filesystem::path& ca_file = {},
+    bool allow_path = false);
 
 boost::asio::awaitable<boost::beast::http::response<boost::beast::http::string_body>> run_proxy(
     const ProxyUpstream& upstream,
