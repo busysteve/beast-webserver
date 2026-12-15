@@ -8,6 +8,7 @@
 - [Running the Server](#running-the-server)
 - [Configuration File Reference](#configuration-file-reference)
 - [Virtual Hosting and TLS (SNI)](#virtual-hosting-and-tls-sni)
+- [IP Access Control](#ip-access-control)
 - [Static File Serving](#static-file-serving)
 - [CGI Scripts](#cgi-scripts)
 - [Reverse Proxy](#reverse-proxy)
@@ -77,7 +78,7 @@ curl -H 'Host: alpha.test' --data 'hello CGI' \
 ### Signals, Reloading, and Exit Codes
 
 - **Shutdown:** Send `SIGINT` (Ctrl+C) or `SIGTERM` for a clean shutdown. The server stops accepting new connections, closes all listeners, and stops and joins its worker pool.
-- **Reloading:** Configuration and TLS certificates are loaded once at startup. Restart the process to apply config changes or renewed certificates.
+- **Reloading:** Main configuration and TLS certificates are loaded once at startup (restart to apply config or certificate changes). Configured `ip_whitelist` and `ip_blacklist` files are automatically reloaded on the `ip_list_interval` schedule without restarting.
 - **Exit codes:**
   - `0` — Clean shutdown after `SIGINT` or `SIGTERM`.
   - `1` — Configuration error or startup failure (diagnostic printed to `stderr`, including `<file>:<line>: <reason>` for config errors).
@@ -210,6 +211,30 @@ Sets the upstream deadline in seconds for all `proxy` and `route` requests (defa
 proxy_timeout 300
 ```
 
+#### `ip_whitelist FILE`
+
+Sets the path to a separate IP whitelist file (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to disable). When configured, only client IPs matching an entry in this file are allowed; all other IPs receive `403 Forbidden`.
+
+```text
+ip_whitelist whitelist.txt
+```
+
+#### `ip_blacklist FILE`
+
+Sets the path to a separate IP blacklist file (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to disable). Any client IP matching an entry in this file receives `403 Forbidden`.
+
+```text
+ip_blacklist blacklist.txt
+```
+
+#### `ip_list_interval SECONDS`
+
+Sets the reload interval in seconds for configured `ip_whitelist` and `ip_blacklist` files (default: `60`, allowed range: `1`–`86400`).
+
+```text
+ip_list_interval 30
+```
+
 ---
 
 ## Virtual Hosting and TLS (SNI)
@@ -261,6 +286,34 @@ curl --noproxy '*' --resolve alpha.test:8443:127.0.0.1 \
 curl --noproxy '*' --resolve beta.test:8443:127.0.0.1 \
   --cacert example/tls/beta.pem https://beta.test:8443/
 ```
+
+---
+
+## IP Access Control
+
+`beast-webserver` supports periodic IP whitelisting and blacklisting via separate files configured with `ip_whitelist`, `ip_blacklist`, and `ip_list_interval`.
+
+### List File Format
+
+- One entry per line: an IPv4 address (`192.168.1.10`), IPv4 CIDR (`10.0.0.0/8`), IPv6 address (`::1`), or IPv6 CIDR (`2001:db8::/32`).
+- Blank lines and `#` comments (both full-line and inline trailing comments) are ignored.
+- IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1` on dual-stack sockets) are normalized to IPv4 so IPv4 rules match consistently.
+
+Example `blacklist.txt`:
+
+```text
+# Blocked scanners
+203.0.113.42
+198.51.100.0/24   # abusive subnet
+2001:db8:bad::/48
+```
+
+### Evaluation Order and Reloading
+
+- **Blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected with `403 Forbidden`.
+- **Whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. (If both lists are configured, a client must be in the whitelist and not in the blacklist.)
+- **Startup vs. periodic reload:** Files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged to `stderr` and the previously loaded list remains active.
+- **Request handling:** IP filtering runs immediately after reading the HTTP request headers (before `100 Continue`, request body reads, static files, CGI, or reverse proxying). Blocked requests receive `403 Forbidden` and are logged with `status=403`.
 
 ---
 
@@ -461,6 +514,7 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `200 OK` | Static file served (or default CGI status). |
 | `302 Found` | Default CGI status when `Location` is set without `Status`. |
 | `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
+| `403 Forbidden` | Client IP matched `ip_blacklist` or was not present in a configured `ip_whitelist`. |
 | `404 Not Found` | Unknown `Host`, missing static file/directory `index.html`, symlink escaping root, disabled CGI, or missing CGI executable. |
 | `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (includes `Allow: GET, HEAD`), or `CONNECT` request to a reverse proxy. |
 | `413 Payload Too Large` | Request body exceeds 1 MiB. |
@@ -533,4 +587,4 @@ WantedBy=multi-user.target
 - **HTTP/1.1 only, no HTTP keep-alive:** One HTTP request per TCP/TLS connection (WebSocket upgrades tunnel over the upgraded connection until closed); HTTP/2 and HTTP/3 are not supported.
 - **Buffered non-WebSocket proxy & CGI responses:** Normal HTTP proxy and CGI responses larger than 8 MiB or long-lived HTTP streams (e.g., SSE) are not supported. Static files are streamed directly via `file_body` without the 8 MiB cap, and WebSocket connections stream bidirectionally without the 8 MiB cap.
 - **No automatic HTTP → HTTPS redirect:** Configure redirection externally or handle it in an upstream/CGI handler if needed.
-- **No live reload:** Updating the config file or renewing TLS certificates requires restarting the server.
+- **No live config reload:** Updating the main config file or renewing TLS certificates requires restarting the server (IP whitelist and blacklist files reload automatically on `ip_list_interval`).

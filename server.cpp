@@ -1,4 +1,5 @@
 #include "cgi.hpp"
+#include "ip_filter.hpp"
 #include "proxy.hpp"
 
 #include <boost/asio.hpp>
@@ -55,6 +56,9 @@ struct Config {
     ssl::context* default_tls = nullptr;
     std::string default_tls_name;
     std::chrono::seconds proxy_timeout{15};
+    fs::path ip_whitelist;
+    fs::path ip_blacklist;
+    std::chrono::seconds ip_list_interval{60};
 };
 
 std::string lower(std::string_view value) {
@@ -216,6 +220,21 @@ void load_config(Config& config, const fs::path& path) {
                 if (!(fields >> seconds) || seconds == 0 || seconds > 3600)
                     throw std::runtime_error("Expected a proxy timeout in seconds (1-3600)");
                 config.proxy_timeout = std::chrono::seconds(seconds);
+            } else if (directive == "ip_whitelist") {
+                std::string file;
+                if (!(fields >> std::quoted(file)) || file.empty())
+                    throw std::runtime_error("Expected a whitelist file path");
+                config.ip_whitelist = file == "-" ? fs::path{} : (base / file);
+            } else if (directive == "ip_blacklist") {
+                std::string file;
+                if (!(fields >> std::quoted(file)) || file.empty())
+                    throw std::runtime_error("Expected a blacklist file path");
+                config.ip_blacklist = file == "-" ? fs::path{} : (base / file);
+            } else if (directive == "ip_list_interval") {
+                long long seconds;
+                if (!(fields >> seconds) || seconds < 1 || seconds > 86400)
+                    throw std::runtime_error("Expected an IP list reload interval in seconds (1-86400)");
+                config.ip_list_interval = std::chrono::seconds(seconds);
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -330,6 +349,7 @@ struct ConnectionInfo {
     std::string tls_name;
     std::string server_port;
     std::string remote_address;
+    net::ip::address remote_ip;
 };
 
 std::string log_field(std::string_view value) {
@@ -537,7 +557,8 @@ net::awaitable<void> send(Stream& stream, http::response<Body>& response,
 }
 
 template<class Stream>
-net::awaitable<void> serve_http(Stream& stream, const Config& config, const ConnectionInfo& info) {
+net::awaitable<void> serve_http(Stream& stream, const Config& config,
+                                const IpFilter& ip_filter, const ConnectionInfo& info) {
     auto& transport = beast::get_lowest_layer(stream);
     beast::flat_buffer buffer;
     http::request_parser<http::string_body> parser;
@@ -549,6 +570,11 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config, const Conn
     co_await http::async_read_header(stream, buffer, parser, token);
 
     auto version = parser.get().version();
+    if (!ec && !ip_filter.is_allowed(info.remote_ip)) {
+        auto response = error_response(http::status::forbidden, version == 10 ? 10 : 11);
+        co_await send(stream, response, parser.get(), info);
+        co_return;
+    }
     if (!ec && parser.get().count(http::field::expect)) {
         if (version != 11 || !beast::iequals(parser.get()[http::field::expect], "100-continue")) {
             auto response = error_response(http::status::expectation_failed, version);
@@ -564,7 +590,8 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config, const Conn
     if (ec) {
         if (ec.category() == make_error_code(http::error::bad_method).category() &&
             ec != http::error::end_of_stream && ec != http::error::partial_message) {
-            auto status = ec == http::error::body_limit ? http::status::payload_too_large :
+            auto status = !ip_filter.is_allowed(info.remote_ip) ? http::status::forbidden :
+                ec == http::error::body_limit ? http::status::payload_too_large :
                 ec == http::error::header_limit ? http::status::request_header_fields_too_large :
                 http::status::bad_request;
             auto response = error_response(status, version == 10 ? 10 : 11);
@@ -581,22 +608,24 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config, const Conn
         co_await send(stream, *text, parser.get(), info);
 }
 
-net::awaitable<void> serve(tcp::socket socket, const Config& config, bool tls) {
+net::awaitable<void> serve(tcp::socket socket, const Config& config,
+                           const IpFilter& ip_filter, bool tls) {
+    auto remote_ip = socket.remote_endpoint().address();
     ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
-                        socket.remote_endpoint().address().to_string()};
+                        remote_ip.to_string(), remote_ip};
     if (tls) {
         TlsStream stream(std::move(socket), *config.default_tls);
         beast::get_lowest_layer(stream).expires_after(15s);
         co_await stream.async_handshake(ssl::stream_base::server, net::use_awaitable);
         const auto* name = SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name);
         info.tls_name = name ? lower(name) : config.default_tls_name;
-        co_await serve_http(stream, config, info);
+        co_await serve_http(stream, config, ip_filter, info);
         beast::get_lowest_layer(stream).expires_after(2s);
         beast::error_code ignored;
         co_await stream.async_shutdown(net::redirect_error(net::use_awaitable, ignored));
     } else {
         beast::tcp_stream stream(std::move(socket));
-        co_await serve_http(stream, config, info);
+        co_await serve_http(stream, config, ip_filter, info);
         beast::error_code ignored;
         stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
     }
@@ -604,8 +633,10 @@ net::awaitable<void> serve(tcp::socket socket, const Config& config, bool tls) {
 
 class Server {
     const Config& config_;
+    IpFilter ip_filter_;
     net::io_context accept_context_;
     net::signal_set signals_{accept_context_, SIGINT, SIGTERM};
+    net::steady_timer ip_list_timer_{accept_context_};
     std::counting_semaphore<32> slots_{32};
     net::thread_pool workers_{8};
     std::vector<std::unique_ptr<tcp::acceptor>> listeners_;
@@ -615,13 +646,24 @@ class Server {
         tcp::socket socket{context};
     };
 
+    void schedule_ip_reload() {
+        if (!ip_filter_.enabled()) return;
+        ip_list_timer_.expires_after(config_.ip_list_interval);
+        ip_list_timer_.async_wait([this](beast::error_code ec) {
+            if (ec) return;
+            ip_filter_.reload();
+            schedule_ip_reload();
+        });
+    }
+
     void accept(tcp::acceptor& listener, bool tls) {
         auto incoming = std::make_shared<Incoming>();
         listener.async_accept(incoming->socket, [this, &listener, tls, incoming](beast::error_code ec) {
             if (!ec && slots_.try_acquire()) {
                 net::post(workers_, [this, tls, incoming] {
                     try {
-                        net::co_spawn(incoming->context, serve(std::move(incoming->socket), config_, tls),
+                        net::co_spawn(incoming->context,
+                            serve(std::move(incoming->socket), config_, ip_filter_, tls),
                             [](std::exception_ptr error) {
                                 if (!error) return;
                                 try {
@@ -653,6 +695,7 @@ class Server {
 
 public:
     explicit Server(const Config& config) : config_(config) {
+        ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
         for (const auto& [endpoint, tls] : config.listeners) {
             auto listener = std::make_unique<tcp::acceptor>(accept_context_);
             listener->open(endpoint.protocol());
@@ -663,6 +706,7 @@ public:
             listeners_.push_back(std::move(listener));
             std::cerr << (tls ? "HTTPS " : "HTTP ") << endpoint << '\n';
         }
+        schedule_ip_reload();
     }
 
     void run() {
@@ -670,6 +714,7 @@ public:
             if (!ec) accept_context_.stop();
         });
         accept_context_.run();
+        ip_list_timer_.cancel();
         for (auto& listener : listeners_) listener->close();
         workers_.stop();
         workers_.join();

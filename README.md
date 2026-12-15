@@ -80,6 +80,20 @@ For `https://` upstreams, TLS 1.2 or newer is required and the upstream certific
 
 Upstream responses are capped at 8 MiB and 15 seconds by default (configurable with `proxy_timeout SECONDS`, `1`–`3600`), returning `502 Bad Gateway` on upstream errors and `504 Gateway Timeout` on timeouts. WebSocket upgrades (`Upgrade: websocket` / `101 Switching Protocols`) are proxied bidirectionally for both `proxy` and `route` entries, over HTTP and HTTPS.
 
+## IP access control
+
+Configure separate IP whitelist and/or blacklist files in the server config and control how often they are reloaded:
+
+```text
+ip_whitelist whitelist.txt
+ip_blacklist blacklist.txt
+ip_list_interval 30
+```
+
+Each list file contains one IPv4/IPv6 address or CIDR range (e.g. `192.168.1.0/24`, `2001:db8::/32`) per line. Blank lines and `#` comments (full-line or inline) are ignored. Paths are resolved relative to the config file unless absolute; use `-` to disable a list. Lists are loaded at startup and reloaded automatically every `ip_list_interval` seconds (default `60`, range `1`–`86400`). If a reload fails, the error is logged to standard error and the previous list remains active.
+
+When a client IP matches the blacklist, or when a whitelist is configured and the client IP is not whitelisted, the server responds with `403 Forbidden` and logs `status=403`. Blacklist entries take precedence over whitelist entries.
+
 ## Static files and CGI
 
 Static files support GET and HEAD. A directory request serves its `index.html` when present. A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
