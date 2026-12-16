@@ -107,6 +107,7 @@ Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting t
 ![Screenshot](./IP-Blocking-Monitor.png)
 
 
+
 ## Static files and CGI
 
 Static files support GET and HEAD. A directory request serves its `index.html` when present. A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
