@@ -654,7 +654,12 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         co_await send(stream, *file, parser.get(), info);
     else if (auto* text = std::get_if<TextResponse>(&response)) {
         auto status = text->result();
-        if (status == http::status::not_found || status == http::status::forbidden)
+        if ( 		status == http::status::bad_request || 
+			status == http::status::unauthorized || 
+			status == http::status::bad_gateway || 
+			status == http::status::not_found || 
+			status == http::status::forbidden
+			)
             ip_filter.record_offense(info.remote_ip);
         co_await send(stream, *text, parser.get(), info);
     }
