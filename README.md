@@ -92,7 +92,15 @@ ip_list_interval 30
 
 Each list file contains one IPv4/IPv6 address or CIDR range (e.g. `192.168.1.0/24`, `2001:db8::/32`) per line. Blank lines and `#` comments (full-line or inline) are ignored. Paths are resolved relative to the config file unless absolute; use `-` to disable a list. Lists are loaded at startup and reloaded automatically every `ip_list_interval` seconds (default `60`, range `1`–`86400`). If a reload fails, the error is logged to standard error and the previous list remains active.
 
-When a client IP matches the blacklist, or when a whitelist is configured and the client IP is not whitelisted, the server responds with `403 Forbidden` and logs `status=403`. Blacklist entries take precedence over whitelist entries.
+When a client IP matches the blacklist, or when a whitelist is configured and the client IP is not whitelisted, the server responds with `403 Forbidden` and logs `status=403`. Static blacklist entries take precedence over static whitelist entries.
+
+Optional automatic blacklisting temporarily blocks clients that trigger repeated `403`/`404` responses:
+
+```text
+auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS
+```
+
+Entries track each client IP's `403`/`404` count and last offense timestamp. If `AGE_SECONDS` elapses since the last `403`/`404` before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client receives `403 Forbidden` for `BLOCK_SECONDS`. Whitelisted IPs take priority and are exempt from auto-blacklisting.
 
 ## Static files and CGI
 

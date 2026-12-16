@@ -59,6 +59,7 @@ struct Config {
     fs::path ip_whitelist;
     fs::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
+    AutoBlacklistConfig auto_blacklist;
 };
 
 std::string lower(std::string_view value) {
@@ -235,6 +236,22 @@ void load_config(Config& config, const fs::path& path) {
                 if (!(fields >> seconds) || seconds < 1 || seconds > 86400)
                     throw std::runtime_error("Expected an IP list reload interval in seconds (1-86400)");
                 config.ip_list_interval = std::chrono::seconds(seconds);
+            } else if (directive == "auto_blacklist") {
+                long long max_count = 0;
+                long long age_seconds = 0;
+                long long block_seconds = 0;
+                if (!(fields >> max_count >> age_seconds >> block_seconds) ||
+                    max_count < 1 || max_count > 100000 ||
+                    age_seconds < 1 || age_seconds > 86400 ||
+                    block_seconds < 1 || block_seconds > 604800)
+                    throw std::runtime_error(
+                        "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
+                config.auto_blacklist = {
+                    true,
+                    static_cast<unsigned>(max_count),
+                    std::chrono::seconds(age_seconds),
+                    std::chrono::seconds(block_seconds)
+                };
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -558,7 +575,7 @@ net::awaitable<void> send(Stream& stream, http::response<Body>& response,
 
 template<class Stream>
 net::awaitable<void> serve_http(Stream& stream, const Config& config,
-                                const IpFilter& ip_filter, const ConnectionInfo& info) {
+                                IpFilter& ip_filter, const ConnectionInfo& info) {
     auto& transport = beast::get_lowest_layer(stream);
     beast::flat_buffer buffer;
     http::request_parser<http::string_body> parser;
@@ -604,12 +621,16 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     auto response = co_await route(stream, buffer, config, parser.get(), info);
     if (auto* file = std::get_if<FileResponse>(&response))
         co_await send(stream, *file, parser.get(), info);
-    else if (auto* text = std::get_if<TextResponse>(&response))
+    else if (auto* text = std::get_if<TextResponse>(&response)) {
+        auto status = text->result();
+        if (status == http::status::not_found || status == http::status::forbidden)
+            ip_filter.record_offense(info.remote_ip);
         co_await send(stream, *text, parser.get(), info);
+    }
 }
 
 net::awaitable<void> serve(tcp::socket socket, const Config& config,
-                           const IpFilter& ip_filter, bool tls) {
+                           IpFilter& ip_filter, bool tls) {
     auto remote_ip = socket.remote_endpoint().address();
     ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
                         remote_ip.to_string(), remote_ip};
@@ -637,6 +658,7 @@ class Server {
     net::io_context accept_context_;
     net::signal_set signals_{accept_context_, SIGINT, SIGTERM};
     net::steady_timer ip_list_timer_{accept_context_};
+    net::steady_timer auto_blacklist_timer_{accept_context_};
     std::counting_semaphore<32> slots_{32};
     net::thread_pool workers_{8};
     std::vector<std::unique_ptr<tcp::acceptor>> listeners_;
@@ -653,6 +675,19 @@ class Server {
             if (ec) return;
             ip_filter_.reload();
             schedule_ip_reload();
+        });
+    }
+
+    void schedule_auto_blacklist_prune() {
+        if (!ip_filter_.auto_blacklist_enabled()) return;
+        auto interval = std::clamp(
+            std::min(config_.auto_blacklist.age, config_.auto_blacklist.block_duration),
+            1s, 60s);
+        auto_blacklist_timer_.expires_after(interval);
+        auto_blacklist_timer_.async_wait([this](beast::error_code ec) {
+            if (ec) return;
+            ip_filter_.prune_auto_blacklist();
+            schedule_auto_blacklist_prune();
         });
     }
 
@@ -696,6 +731,7 @@ class Server {
 public:
     explicit Server(const Config& config) : config_(config) {
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
+        ip_filter_.configure_auto_blacklist(config_.auto_blacklist);
         for (const auto& [endpoint, tls] : config.listeners) {
             auto listener = std::make_unique<tcp::acceptor>(accept_context_);
             listener->open(endpoint.protocol());
@@ -707,6 +743,7 @@ public:
             std::cerr << (tls ? "HTTPS " : "HTTP ") << endpoint << '\n';
         }
         schedule_ip_reload();
+        schedule_auto_blacklist_prune();
     }
 
     void run() {
@@ -715,6 +752,7 @@ public:
         });
         accept_context_.run();
         ip_list_timer_.cancel();
+        auto_blacklist_timer_.cancel();
         for (auto& listener : listeners_) listener->close();
         workers_.stop();
         workers_.join();

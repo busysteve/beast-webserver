@@ -2,11 +2,22 @@
 
 #include <array>
 #include <boost/asio/ip/address.hpp>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+struct AutoBlacklistConfig {
+    bool enabled = false;
+    unsigned max_count = 0;
+    std::chrono::seconds age{0};
+    std::chrono::seconds block_duration{0};
+};
 
 class IpFilter {
 public:
@@ -31,14 +42,20 @@ public:
 
     void configure(const std::filesystem::path& whitelist_path,
                    const std::filesystem::path& blacklist_path);
+    void configure_auto_blacklist(const AutoBlacklistConfig& config);
     void reload();
 
     bool enabled() const;
-    bool is_allowed(const boost::asio::ip::address& address) const;
+    bool auto_blacklist_enabled() const;
+    bool is_allowed(const boost::asio::ip::address& address);
+    void record_offense(const boost::asio::ip::address& address);
+    void prune_auto_blacklist();
 
     static IpList parse_file(const std::filesystem::path& path);
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     std::filesystem::path whitelist_path_;
     std::filesystem::path blacklist_path_;
     bool whitelist_enabled_ = false;
@@ -46,4 +63,8 @@ private:
     mutable std::shared_mutex mutex_;
     IpList whitelist_;
     IpList blacklist_;
+
+    AutoBlacklistConfig auto_config_;
+    mutable std::mutex auto_mutex_;
+    std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> auto_blacklist_;
 };

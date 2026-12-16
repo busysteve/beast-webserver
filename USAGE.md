@@ -235,6 +235,20 @@ Sets the reload interval in seconds for configured `ip_whitelist` and `ip_blackl
 ip_list_interval 30
 ```
 
+#### `auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS`
+
+Enables automatic temporary blacklisting for client IPs that trigger repeated `403` or `404` responses.
+
+```text
+auto_blacklist 10 300 600
+```
+
+| Field | Description |
+| --- | --- |
+| `MAX_COUNT` | Number of `403`/`404` responses required to trigger a block (`1`–`100000`). |
+| `AGE_SECONDS` | Seconds after the client's last `403`/`404` before an unblocked entry ages off (`1`–`86400`). |
+| `BLOCK_SECONDS` | Duration in seconds to block the client with `403 Forbidden` once `MAX_COUNT` is reached (`1`–`604800`). |
+
 ---
 
 ## Virtual Hosting and TLS (SNI)
@@ -310,9 +324,13 @@ Example `blacklist.txt`:
 
 ### Evaluation Order and Reloading
 
-- **Blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected with `403 Forbidden`.
-- **Whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. (If both lists are configured, a client must be in the whitelist and not in the blacklist.)
-- **Startup vs. periodic reload:** Files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged to `stderr` and the previously loaded list remains active.
+- **Static blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected with `403 Forbidden`.
+- **Static whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. If the client IP matches `ip_whitelist`, it is allowed and takes priority over `auto_blacklist` (whitelisted IPs are exempt from auto-blacklisting).
+- **Auto-blacklist third:** If `auto_blacklist` is configured, each non-whitelisted client IP is tracked with its count of routed `403`/`404` responses and timestamp of the most recent one:
+  - Entries whose last `403`/`404` is older than `AGE_SECONDS` age off automatically (and are pruned periodically).
+  - Once the count reaches `MAX_COUNT`, the client receives `403 Forbidden` for `BLOCK_SECONDS` (retries while blocked do not extend the block duration, and a notice is logged to `stderr`).
+  - After `BLOCK_SECONDS` elapses, the entry expires and normal access resumes.
+- **Startup vs. periodic reload:** Static list files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged to `stderr` and the previously loaded list remains active.
 - **Request handling:** IP filtering runs immediately after reading the HTTP request headers (before `100 Continue`, request body reads, static files, CGI, or reverse proxying). Blocked requests receive `403 Forbidden` and are logged with `status=403`.
 
 ---
@@ -514,7 +532,7 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `200 OK` | Static file served (or default CGI status). |
 | `302 Found` | Default CGI status when `Location` is set without `Status`. |
 | `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
-| `403 Forbidden` | Client IP matched `ip_blacklist` or was not present in a configured `ip_whitelist`. |
+| `403 Forbidden` | Client IP matched `ip_blacklist`, was not present in a configured `ip_whitelist`, or was temporarily blocked by `auto_blacklist`. |
 | `404 Not Found` | Unknown `Host`, missing static file/directory `index.html`, symlink escaping root, disabled CGI, or missing CGI executable. |
 | `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (includes `Allow: GET, HEAD`), or `CONNECT` request to a reverse proxy. |
 | `413 Payload Too Large` | Request body exceeds 1 MiB. |

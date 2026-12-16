@@ -185,6 +185,12 @@ void IpFilter::configure(const fs::path& whitelist_path, const fs::path& blackli
     blacklist_ = std::move(new_blacklist);
 }
 
+void IpFilter::configure_auto_blacklist(const AutoBlacklistConfig& config) {
+    std::lock_guard lock(auto_mutex_);
+    auto_config_ = config;
+    auto_blacklist_.clear();
+}
+
 void IpFilter::reload() {
     if (whitelist_enabled_) {
         try {
@@ -212,11 +218,88 @@ bool IpFilter::enabled() const {
     return whitelist_enabled_ || blacklist_enabled_;
 }
 
-bool IpFilter::is_allowed(const net::ip::address& address) const {
-    if (!whitelist_enabled_ && !blacklist_enabled_) return true;
+bool IpFilter::auto_blacklist_enabled() const {
+    return auto_config_.enabled;
+}
+
+bool IpFilter::is_allowed(const net::ip::address& address) {
+    if (!whitelist_enabled_ && !blacklist_enabled_ && !auto_config_.enabled) return true;
     auto normalized = normalize_address(address);
-    std::shared_lock lock(mutex_);
-    if (blacklist_enabled_ && blacklist_.contains(normalized)) return false;
-    if (whitelist_enabled_ && !whitelist_.contains(normalized)) return false;
+    if (whitelist_enabled_ || blacklist_enabled_) {
+        std::shared_lock lock(mutex_);
+        if (blacklist_enabled_ && blacklist_.contains(normalized)) return false;
+        if (whitelist_enabled_) return whitelist_.contains(normalized);
+    }
+    if (!auto_config_.enabled) return true;
+
+    auto now = Clock::now();
+    std::lock_guard lock(auto_mutex_);
+    auto it = auto_blacklist_.find(normalized);
+    if (it == auto_blacklist_.end()) return true;
+
+    const auto& [count, last_time] = it->second;
+    if (count >= auto_config_.max_count) {
+        if (now - last_time < auto_config_.block_duration) return false;
+        auto_blacklist_.erase(it);
+        return true;
+    }
+    if (now - last_time >= auto_config_.age) {
+        auto_blacklist_.erase(it);
+    }
     return true;
+}
+
+void IpFilter::record_offense(const net::ip::address& address) {
+    if (!auto_config_.enabled) return;
+    auto normalized = normalize_address(address);
+    if (whitelist_enabled_) {
+        std::shared_lock lock(mutex_);
+        if (whitelist_.contains(normalized)) return;
+    }
+
+    auto now = Clock::now();
+    bool newly_blocked = false;
+    {
+        std::lock_guard lock(auto_mutex_);
+        auto it = auto_blacklist_.find(normalized);
+        if (it == auto_blacklist_.end()) {
+            auto_blacklist_.emplace(normalized, std::make_pair(1u, now));
+            newly_blocked = (auto_config_.max_count == 1);
+        } else {
+            auto& [count, last_time] = it->second;
+            if (count >= auto_config_.max_count) {
+                if (now - last_time >= auto_config_.block_duration) {
+                    count = 1;
+                    last_time = now;
+                    newly_blocked = (auto_config_.max_count == 1);
+                }
+            } else if (now - last_time >= auto_config_.age) {
+                count = 1;
+                last_time = now;
+                newly_blocked = (auto_config_.max_count == 1);
+            } else {
+                ++count;
+                last_time = now;
+                newly_blocked = (count == auto_config_.max_count);
+            }
+        }
+    }
+    if (newly_blocked) {
+        std::osyncstream(std::cerr)
+            << "Auto-blacklist: blocking " << normalized.to_string()
+            << " for " << auto_config_.block_duration.count()
+            << "s after " << auto_config_.max_count << " 403/404 responses\n";
+    }
+}
+
+void IpFilter::prune_auto_blacklist() {
+    if (!auto_config_.enabled) return;
+    auto now = Clock::now();
+    std::lock_guard lock(auto_mutex_);
+    std::erase_if(auto_blacklist_, [&](const auto& entry) {
+        const auto& [count, last_time] = entry.second;
+        return count >= auto_config_.max_count
+            ? (now - last_time >= auto_config_.block_duration)
+            : (now - last_time >= auto_config_.age);
+    });
 }
