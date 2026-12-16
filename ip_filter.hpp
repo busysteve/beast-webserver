@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -17,6 +18,33 @@ struct AutoBlacklistConfig {
     unsigned max_count = 0;
     std::chrono::seconds age{0};
     std::chrono::seconds block_duration{0};
+};
+
+struct AutoBlacklistEntryState {
+    std::string ip;
+    unsigned count = 0;
+    bool blocked = false;
+    long long seconds_since_last = 0;
+    long long seconds_remaining = 0;
+};
+
+struct IpFilterState {
+    bool whitelist_enabled = false;
+    std::string whitelist_path;
+    std::vector<std::string> whitelist_entries;
+    std::chrono::system_clock::time_point whitelist_loaded_at{};
+    std::string whitelist_last_error;
+
+    bool blacklist_enabled = false;
+    std::string blacklist_path;
+    std::vector<std::string> blacklist_entries;
+    std::chrono::system_clock::time_point blacklist_loaded_at{};
+    std::string blacklist_last_error;
+
+    std::chrono::seconds reload_interval{0};
+
+    AutoBlacklistConfig auto_config;
+    std::vector<AutoBlacklistEntryState> auto_entries;
 };
 
 class IpFilter {
@@ -36,6 +64,7 @@ public:
         std::vector<Ipv4Cidr> v4_cidrs;
         std::vector<std::array<unsigned char, 16>> v6_exact;
         std::vector<Ipv6Cidr> v6_cidrs;
+        std::vector<std::string> entries;
 
         bool contains(const boost::asio::ip::address& address) const;
     };
@@ -50,6 +79,7 @@ public:
     bool is_allowed(const boost::asio::ip::address& address);
     void record_offense(const boost::asio::ip::address& address);
     void prune_auto_blacklist();
+    IpFilterState snapshot(std::chrono::seconds reload_interval) const;
 
     static IpList parse_file(const std::filesystem::path& path);
 
@@ -63,6 +93,10 @@ private:
     mutable std::shared_mutex mutex_;
     IpList whitelist_;
     IpList blacklist_;
+    std::chrono::system_clock::time_point whitelist_loaded_at_{};
+    std::chrono::system_clock::time_point blacklist_loaded_at_{};
+    std::string whitelist_last_error_;
+    std::string blacklist_last_error_;
 
     AutoBlacklistConfig auto_config_;
     mutable std::mutex auto_mutex_;

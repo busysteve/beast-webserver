@@ -154,6 +154,7 @@ IpFilter::IpList IpFilter::parse_file(const fs::path& path) {
                     }
                 }
             }
+            list.entries.emplace_back(token);
         } catch (const std::exception& error) {
             throw std::runtime_error(path.string() + ":" + std::to_string(number) + ": " + error.what());
         }
@@ -175,6 +176,7 @@ void IpFilter::configure(const fs::path& whitelist_path, const fs::path& blackli
 
     if (has_whitelist) new_whitelist = parse_file(whitelist_path);
     if (has_blacklist) new_blacklist = parse_file(blacklist_path);
+    auto now = std::chrono::system_clock::now();
 
     std::unique_lock lock(mutex_);
     whitelist_path_ = whitelist_path;
@@ -183,6 +185,10 @@ void IpFilter::configure(const fs::path& whitelist_path, const fs::path& blackli
     blacklist_enabled_ = has_blacklist;
     whitelist_ = std::move(new_whitelist);
     blacklist_ = std::move(new_blacklist);
+    whitelist_loaded_at_ = has_whitelist ? now : std::chrono::system_clock::time_point{};
+    blacklist_loaded_at_ = has_blacklist ? now : std::chrono::system_clock::time_point{};
+    whitelist_last_error_.clear();
+    blacklist_last_error_.clear();
 }
 
 void IpFilter::configure_auto_blacklist(const AutoBlacklistConfig& config) {
@@ -195,9 +201,16 @@ void IpFilter::reload() {
     if (whitelist_enabled_) {
         try {
             auto updated = parse_file(whitelist_path_);
+            auto now = std::chrono::system_clock::now();
             std::unique_lock lock(mutex_);
             whitelist_ = std::move(updated);
+            whitelist_loaded_at_ = now;
+            whitelist_last_error_.clear();
         } catch (const std::exception& error) {
+            {
+                std::unique_lock lock(mutex_);
+                whitelist_last_error_ = error.what();
+            }
             std::osyncstream(std::cerr)
                 << "IP whitelist reload failed (" << error.what() << "); keeping previous list\n";
         }
@@ -205,9 +218,16 @@ void IpFilter::reload() {
     if (blacklist_enabled_) {
         try {
             auto updated = parse_file(blacklist_path_);
+            auto now = std::chrono::system_clock::now();
             std::unique_lock lock(mutex_);
             blacklist_ = std::move(updated);
+            blacklist_loaded_at_ = now;
+            blacklist_last_error_.clear();
         } catch (const std::exception& error) {
+            {
+                std::unique_lock lock(mutex_);
+                blacklist_last_error_ = error.what();
+            }
             std::osyncstream(std::cerr)
                 << "IP blacklist reload failed (" << error.what() << "); keeping previous list\n";
         }
@@ -302,4 +322,55 @@ void IpFilter::prune_auto_blacklist() {
             ? (now - last_time >= auto_config_.block_duration)
             : (now - last_time >= auto_config_.age);
     });
+}
+
+IpFilterState IpFilter::snapshot(std::chrono::seconds reload_interval) const {
+    IpFilterState state;
+    state.reload_interval = reload_interval;
+    {
+        std::shared_lock lock(mutex_);
+        state.whitelist_enabled = whitelist_enabled_;
+        state.whitelist_path = whitelist_path_.string();
+        state.whitelist_entries = whitelist_.entries;
+        state.whitelist_loaded_at = whitelist_loaded_at_;
+        state.whitelist_last_error = whitelist_last_error_;
+
+        state.blacklist_enabled = blacklist_enabled_;
+        state.blacklist_path = blacklist_path_.string();
+        state.blacklist_entries = blacklist_.entries;
+        state.blacklist_loaded_at = blacklist_loaded_at_;
+        state.blacklist_last_error = blacklist_last_error_;
+    }
+    {
+        auto now = Clock::now();
+        std::lock_guard lock(auto_mutex_);
+        state.auto_config = auto_config_;
+        if (auto_config_.enabled) {
+            for (const auto& [ip, record] : auto_blacklist_) {
+                const auto& [count, last_time] = record;
+                auto elapsed = now - last_time;
+                bool blocked = count >= auto_config_.max_count;
+                auto limit = blocked ? auto_config_.block_duration : auto_config_.age;
+                if (elapsed >= limit) continue;
+                auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+                auto remaining_s = std::chrono::duration_cast<std::chrono::seconds>(limit - elapsed).count();
+                state.auto_entries.push_back({
+                    ip.to_string(),
+                    count,
+                    blocked,
+                    elapsed_s < 0 ? 0 : elapsed_s,
+                    remaining_s < 0 ? 0 : remaining_s
+                });
+            }
+        }
+    }
+    std::sort(state.auto_entries.begin(), state.auto_entries.end(),
+              [](const AutoBlacklistEntryState& a, const AutoBlacklistEntryState& b) {
+                  if (a.blocked != b.blocked) return a.blocked > b.blocked;
+                  if (a.count != b.count) return a.count > b.count;
+                  if (a.seconds_since_last != b.seconds_since_last)
+                      return a.seconds_since_last < b.seconds_since_last;
+                  return a.ip < b.ip;
+              });
+    return state;
 }

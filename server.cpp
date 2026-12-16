@@ -1,6 +1,7 @@
 #include "cgi.hpp"
 #include "ip_filter.hpp"
 #include "proxy.hpp"
+#include "ui.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <sstream>
 #include <stdexcept>
@@ -60,6 +62,7 @@ struct Config {
     fs::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
+    std::optional<tcp::endpoint> ui_endpoint;
 };
 
 std::string lower(std::string_view value) {
@@ -252,6 +255,34 @@ void load_config(Config& config, const fs::path& path) {
                     std::chrono::seconds(age_seconds),
                     std::chrono::seconds(block_seconds)
                 };
+            } else if (directive == "ui_port") {
+                std::string first, second;
+                if (!(fields >> first))
+                    throw std::runtime_error("Expected [IP] PORT for ui_port");
+                if (first == "-" && !(fields >> second)) {
+                    config.ui_endpoint.reset();
+                } else {
+                    std::string ip_str = "127.0.0.1";
+                    std::string port_str = first;
+                    if (!second.empty() || (fields >> second)) {
+                        ip_str = first;
+                        port_str = second;
+                    }
+                    if (port_str.empty())
+                        throw std::runtime_error("Expected [IP] PORT for ui_port");
+                    unsigned port = 0;
+                    for (char c : port_str) {
+                        if (c < '0' || c > '9')
+                            throw std::runtime_error("Expected a port between 1 and 65535");
+                        port = port * 10 + static_cast<unsigned>(c - '0');
+                        if (port > 65535)
+                            throw std::runtime_error("Expected a port between 1 and 65535");
+                    }
+                    if (port == 0)
+                        throw std::runtime_error("Expected a port between 1 and 65535");
+                    config.ui_endpoint = tcp::endpoint(
+                        net::ip::make_address(ip_str), static_cast<unsigned short>(port));
+                }
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -652,7 +683,40 @@ net::awaitable<void> serve(tcp::socket socket, const Config& config,
     }
 }
 
+net::awaitable<void> serve_ui(tcp::socket socket, const Config& config,
+                              const IpFilter& ip_filter) {
+    auto remote_ip = socket.remote_endpoint().address();
+    ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
+                        remote_ip.to_string(), remote_ip};
+    beast::tcp_stream stream(std::move(socket));
+    beast::flat_buffer buffer;
+    http::request_parser<http::string_body> parser;
+    parser.header_limit(16 * 1024);
+    parser.body_limit(64 * 1024);
+    stream.expires_after(15s);
+    beast::error_code ec;
+    co_await http::async_read(stream, buffer, parser, net::redirect_error(net::use_awaitable, ec));
+    if (ec) {
+        if (ec.category() == make_error_code(http::error::bad_method).category() &&
+            ec != http::error::end_of_stream && ec != http::error::partial_message) {
+            auto version = parser.get().version();
+            auto status = ec == http::error::body_limit ? http::status::payload_too_large :
+                ec == http::error::header_limit ? http::status::request_header_fields_too_large :
+                http::status::bad_request;
+            auto response = error_response(status, version == 10 ? 10 : 11);
+            co_await send(stream, response, parser.get(), info);
+        }
+    } else {
+        auto response = handle_ui_request(parser.get(), ip_filter, config.ip_list_interval);
+        co_await send(stream, response, parser.get(), info);
+    }
+    beast::error_code ignored;
+    stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
+}
+
 class Server {
+    enum class ListenerKind { http, https, ui };
+
     const Config& config_;
     IpFilter ip_filter_;
     net::io_context accept_context_;
@@ -691,24 +755,31 @@ class Server {
         });
     }
 
-    void accept(tcp::acceptor& listener, bool tls) {
+    void accept(tcp::acceptor& listener, ListenerKind kind) {
         auto incoming = std::make_shared<Incoming>();
-        listener.async_accept(incoming->socket, [this, &listener, tls, incoming](beast::error_code ec) {
+        listener.async_accept(incoming->socket, [this, &listener, kind, incoming](beast::error_code ec) {
             if (!ec && slots_.try_acquire()) {
-                net::post(workers_, [this, tls, incoming] {
+                net::post(workers_, [this, kind, incoming] {
                     try {
-                        net::co_spawn(incoming->context,
-                            serve(std::move(incoming->socket), config_, ip_filter_, tls),
-                            [](std::exception_ptr error) {
-                                if (!error) return;
-                                try {
-                                    std::rethrow_exception(error);
-                                } catch (const boost::system::system_error&) {
-                                    // Peer disconnects, TLS errors and timeouts end this session.
-                                } catch (const std::exception& failure) {
-                                    std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
-                                }
-                            });
+                        auto on_done = [](std::exception_ptr error) {
+                            if (!error) return;
+                            try {
+                                std::rethrow_exception(error);
+                            } catch (const boost::system::system_error&) {
+                                // Peer disconnects, TLS errors and timeouts end this session.
+                            } catch (const std::exception& failure) {
+                                std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
+                            }
+                        };
+                        if (kind == ListenerKind::ui) {
+                            net::co_spawn(incoming->context,
+                                serve_ui(std::move(incoming->socket), config_, ip_filter_), on_done);
+                        } else {
+                            net::co_spawn(incoming->context,
+                                serve(std::move(incoming->socket), config_, ip_filter_,
+                                      kind == ListenerKind::https),
+                                on_done);
+                        }
                         incoming->context.run();
                     } catch (const std::exception& failure) {
                         std::osyncstream(std::cerr) << "Worker: " << failure.what() << '\n';
@@ -719,12 +790,12 @@ class Server {
                 if (ec == net::error::operation_aborted) return;
                 std::osyncstream(std::cerr) << "Accept: " << ec.message() << '\n';
                 auto timer = std::make_shared<net::steady_timer>(accept_context_, 1s);
-                timer->async_wait([this, &listener, tls, timer](beast::error_code timer_error) {
-                    if (!timer_error) accept(listener, tls);
+                timer->async_wait([this, &listener, kind, timer](beast::error_code timer_error) {
+                    if (!timer_error) accept(listener, kind);
                 });
                 return;
             }
-            accept(listener, tls);
+            accept(listener, kind);
         });
     }
 
@@ -738,9 +809,20 @@ public:
             listener->set_option(tcp::acceptor::reuse_address(true));
             listener->bind(endpoint);
             listener->listen();
-            accept(*listener, tls);
+            accept(*listener, tls ? ListenerKind::https : ListenerKind::http);
             listeners_.push_back(std::move(listener));
             std::cerr << (tls ? "HTTPS " : "HTTP ") << endpoint << '\n';
+        }
+        if (config_.ui_endpoint) {
+            const auto& endpoint = *config_.ui_endpoint;
+            auto listener = std::make_unique<tcp::acceptor>(accept_context_);
+            listener->open(endpoint.protocol());
+            listener->set_option(tcp::acceptor::reuse_address(true));
+            listener->bind(endpoint);
+            listener->listen();
+            accept(*listener, ListenerKind::ui);
+            listeners_.push_back(std::move(listener));
+            std::cerr << "UI " << endpoint << '\n';
         }
         schedule_ip_reload();
         schedule_auto_blacklist_prune();

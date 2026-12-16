@@ -249,6 +249,22 @@ auto_blacklist 10 300 600
 | `AGE_SECONDS` | Seconds after the client's last `403`/`404` before an unblocked entry ages off (`1`–`86400`). |
 | `BLOCK_SECONDS` | Duration in seconds to block the client with `403 Forbidden` once `MAX_COUNT` is reached (`1`–`604800`). |
 
+#### `ui_port [IP] PORT`
+
+Optional. Starts a lightweight HTTP status UI listener displaying the live state of `ip_whitelist`, `ip_blacklist`, and `auto_blacklist`.
+
+```text
+# Listen on loopback (127.0.0.1:9090)
+ui_port 9090
+
+# Listen on a specific interface
+ui_port ::1 9090
+```
+
+- When `IP` is omitted, binds `127.0.0.1`. Use `-` (or omit the directive) to disable.
+- Serves an HTML dashboard at `/` (with configurable auto-refresh) and a JSON snapshot at `/api/state`.
+- Bypasses virtual host matching and IP filtering so operators can inspect state locally without being blocked.
+
 ---
 
 ## Virtual Hosting and TLS (SNI)
@@ -513,7 +529,7 @@ One line is logged per completed HTTP response:
 
 Operational diagnostics are also written to `stderr`:
 
-- Listener startup: `HTTP <ip>:<port>` / `HTTPS <ip>:<port>`
+- Listener startup: `HTTP <ip>:<port>` / `HTTPS <ip>:<port>` / `UI <ip>:<port>`
 - Accept errors (retried after 1 second): `Accept: <message>`
 - Proxy errors: `Proxy <host>:<port>: <message>` or `Proxy <host>:<port>: timed out`
 - Unexpected session/worker exceptions: `Session: <message>`, `Worker: <message>`

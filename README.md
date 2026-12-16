@@ -102,6 +102,8 @@ auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS
 
 Entries track each client IP's `403`/`404` count and last offense timestamp. If `AGE_SECONDS` elapses since the last `403`/`404` before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client receives `403 Forbidden` for `BLOCK_SECONDS`. Whitelisted IPs take priority and are exempt from auto-blacklisting.
 
+Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting to `127.0.0.1`) to expose a lightweight read-only status UI (`/` for HTML, `/api/state` for JSON) showing the live whitelist, blacklist, and auto-blacklist state.
+
 ## Static files and CGI
 
 Static files support GET and HEAD. A directory request serves its `index.html` when present. A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
