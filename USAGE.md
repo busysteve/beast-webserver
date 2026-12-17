@@ -336,7 +336,7 @@ auto_blacklist 10 300 600
 
 #### `ui_port [IP] PORT`
 
-Optional. Starts a lightweight HTTP status UI listener displaying the live state of `ip_whitelist`, `ip_blacklist`, and `auto_blacklist`.
+Optional. Starts a lightweight HTTP status UI listener displaying webserver and system uptime, rolling 1-hour and 24-hour good (`1xx`–`3xx`) vs. bad (`4xx`/`5xx`) hit counts (excluding `ui_port` requests), and the live state of `ip_whitelist`, `ip_blacklist`, and `auto_blacklist`.
 
 ```text
 # Listen on loopback (127.0.0.1:9090)
@@ -348,7 +348,15 @@ ui_port ::1 9090
 
 - When `IP` is omitted, binds `127.0.0.1`. Use `-` (or omit the directive) to disable.
 - Serves an HTML dashboard at `/` (with configurable auto-refresh) and a JSON snapshot at `/api/state`.
-- Bypasses virtual host matching and IP filtering so operators can inspect state locally without being blocked.
+- Bypasses virtual host matching, IP filtering, and hit counting so operators can inspect state locally without being blocked or skewing metrics.
+
+#### `ui_log on|off`
+
+Controls whether requests handled by `ui_port` are written to the `stderr` access log (default: `on`; accepts `on`/`true`/`1` or `off`/`false`/`0`).
+
+```text
+ui_log off
+```
 
 ---
 

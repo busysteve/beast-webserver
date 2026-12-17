@@ -7,10 +7,18 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/sysinfo.h>
 
 namespace http = boost::beast::http;
 
 namespace {
+
+long long read_system_uptime_seconds() {
+    struct sysinfo info{};
+    if (sysinfo(&info) == 0 && info.uptime >= 0)
+        return static_cast<long long>(info.uptime);
+    return 0;
+}
 
 std::string format_utc(std::chrono::system_clock::time_point tp) {
     if (tp == std::chrono::system_clock::time_point{}) return {};
@@ -32,7 +40,13 @@ std::string format_duration(long long seconds) {
     }
     long long hours = minutes / 60;
     long long rem_m = minutes % 60;
-    return std::to_string(hours) + "h " + std::to_string(rem_m) + "m " + std::to_string(rem_s) + "s";
+    if (hours < 24) {
+        return std::to_string(hours) + "h " + std::to_string(rem_m) + "m " + std::to_string(rem_s) + "s";
+    }
+    long long days = hours / 24;
+    long long rem_h = hours % 24;
+    return std::to_string(days) + "d " + std::to_string(rem_h) + "h " +
+           std::to_string(rem_m) + "m " + std::to_string(rem_s) + "s";
 }
 
 std::string escape_html(std::string_view input) {
@@ -88,11 +102,27 @@ void write_json_string_array(std::ostringstream& out, const std::vector<std::str
     out << ']';
 }
 
-std::string render_json(const IpFilterState& state) {
+std::string render_json(const IpFilterState& state, const MetricsSnapshot& metrics) {
     std::ostringstream out;
     out << "{"
         << "\"generated_at\":" << escape_json(format_utc(std::chrono::system_clock::now())) << ","
         << "\"reload_interval_seconds\":" << state.reload_interval.count() << ","
+        << "\"uptime\":{"
+        << "\"server_seconds\":" << metrics.server_uptime_seconds << ","
+        << "\"server_started_at\":" << escape_json(format_utc(metrics.server_started_at)) << ","
+        << "\"system_seconds\":" << metrics.system_uptime_seconds
+        << "},"
+        << "\"hits\":{"
+        << "\"last_hour\":{"
+        << "\"good\":" << metrics.last_hour.good << ","
+        << "\"bad\":" << metrics.last_hour.bad << ","
+        << "\"total\":" << (metrics.last_hour.good + metrics.last_hour.bad)
+        << "},"
+        << "\"last_24h\":{"
+        << "\"good\":" << metrics.last_24h.good << ","
+        << "\"bad\":" << metrics.last_24h.bad << ","
+        << "\"total\":" << (metrics.last_24h.good + metrics.last_24h.bad)
+        << "}},"
         << "\"whitelist\":{"
         << "\"enabled\":" << (state.whitelist_enabled ? "true" : "false") << ","
         << "\"path\":" << escape_json(state.whitelist_path) << ","
@@ -165,7 +195,7 @@ void render_static_list_section(
     out << "</section>";
 }
 
-std::string render_html(const IpFilterState& state) {
+std::string render_html(const IpFilterState& state, const MetricsSnapshot& metrics) {
     std::size_t auto_blocked = 0;
     std::size_t auto_tracking = 0;
     for (const auto& entry : state.auto_entries) {
@@ -177,7 +207,7 @@ std::string render_html(const IpFilterState& state) {
     out << "<!doctype html>\n<html lang=\"en\">\n<head>\n"
         << "<meta charset=\"utf-8\">\n"
         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-        << "<title>beast-webserver — IP Access State</title>\n"
+        << "<title>beast-webserver — Status &amp; IP Access</title>\n"
         << "<style>\n"
         << ":root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--border:#dcdfe4;--text:#181c20;"
         << "--muted:#5f6975;--code:#eff2f5;--ok-bg:#e6f6ec;--ok-fg:#146c35;--bad-bg:#fdecec;"
@@ -195,10 +225,12 @@ std::string render_html(const IpFilterState& state) {
         << "button,select,a.btn{background:var(--card);color:var(--text);border:1px solid var(--border);"
         << "border-radius:6px;padding:6px 10px;font-size:.88rem;text-decoration:none;cursor:pointer}\n"
         << "button:hover,a.btn:hover{border-color:var(--accent)}\n"
-        << ".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}\n"
+        << ".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}\n"
         << ".stat{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px}\n"
         << ".stat .label{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.04em}\n"
-        << ".stat .value{font-size:1.5rem;font-weight:700;margin-top:4px}\n"
+        << ".stat .value{font-size:1.35rem;font-weight:700;margin-top:4px}\n"
+        << ".stat .detail{color:var(--muted);font-size:.8rem;margin-top:4px}\n"
+        << ".hits-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}\n"
         << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-top:16px}\n"
         << ".card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:16px}\n"
         << ".card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}\n"
@@ -218,7 +250,7 @@ std::string render_html(const IpFilterState& state) {
         << "tr:last-child td{border-bottom:none}\n"
         << ".ip-list{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:6px}\n"
         << "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
-        << "<header><div><h1>beast-webserver IP Access State</h1>"
+        << "<header><div><h1>beast-webserver Status &amp; IP Access</h1>"
         << "<div class=\"sub\">Updated " << escape_html(format_utc(std::chrono::system_clock::now())) << "</div></div>"
         << "<div class=\"controls\">"
         << "<label>Auto-refresh <select id=\"refresh\">"
@@ -227,6 +259,28 @@ std::string render_html(const IpFilterState& state) {
         << "<button type=\"button\" onclick=\"location.reload()\">Refresh</button>"
         << "<a class=\"btn\" href=\"/api/state\">JSON</a>"
         << "</div></header>\n";
+
+    out << "<div class=\"stats\">"
+        << "<div class=\"stat\"><div class=\"label\">Webserver Uptime</div><div class=\"value\">"
+        << escape_html(format_duration(metrics.server_uptime_seconds))
+        << "</div><div class=\"detail\">Started "
+        << escape_html(format_utc(metrics.server_started_at)) << "</div></div>"
+        << "<div class=\"stat\"><div class=\"label\">System Uptime</div><div class=\"value\">"
+        << escape_html(format_duration(metrics.system_uptime_seconds))
+        << "</div><div class=\"detail\">Host OS uptime</div></div>"
+        << "<div class=\"stat\"><div class=\"label\">Hits (Last 1h)</div>"
+        << "<div class=\"hits-row\">"
+        << "<span class=\"badge ok\">Good: " << metrics.last_hour.good << "</span>"
+        << "<span class=\"badge bad\">Bad: " << metrics.last_hour.bad << "</span>"
+        << "</div><div class=\"detail\">Total: "
+        << (metrics.last_hour.good + metrics.last_hour.bad) << " (excl. UI)</div></div>"
+        << "<div class=\"stat\"><div class=\"label\">Hits (Last 24h)</div>"
+        << "<div class=\"hits-row\">"
+        << "<span class=\"badge ok\">Good: " << metrics.last_24h.good << "</span>"
+        << "<span class=\"badge bad\">Bad: " << metrics.last_24h.bad << "</span>"
+        << "</div><div class=\"detail\">Total: "
+        << (metrics.last_24h.good + metrics.last_24h.bad) << " (excl. UI)</div></div>"
+        << "</div>\n";
 
     out << "<div class=\"stats\">"
         << "<div class=\"stat\"><div class=\"label\">Whitelist Entries</div><div class=\"value\">"
@@ -311,9 +365,59 @@ http::response<http::string_body> make_response(
 
 } // namespace
 
+ServerMetrics::ServerMetrics()
+    : started_steady_(Clock::now()),
+      started_wall_(std::chrono::system_clock::now()) {}
+
+void ServerMetrics::record_hit(unsigned status) {
+    auto now = Clock::now();
+    auto elapsed_min = std::chrono::duration_cast<std::chrono::minutes>(now - started_steady_).count();
+    if (elapsed_min < 0) elapsed_min = 0;
+    auto slot = static_cast<std::int64_t>(elapsed_min);
+    auto idx = static_cast<std::size_t>(slot % static_cast<std::int64_t>(minutes_per_day));
+    bool good = (status >= 100 && status < 400);
+
+    std::lock_guard lock(mutex_);
+    auto& bucket = buckets_[idx];
+    if (bucket.minute != slot) {
+        bucket.minute = slot;
+        bucket.good = 0;
+        bucket.bad = 0;
+    }
+    if (good) ++bucket.good;
+    else ++bucket.bad;
+}
+
+MetricsSnapshot ServerMetrics::snapshot() const {
+    auto now = Clock::now();
+    auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(now - started_steady_).count();
+    if (elapsed_s < 0) elapsed_s = 0;
+    auto cur_min = static_cast<std::int64_t>(elapsed_s / 60);
+
+    MetricsSnapshot snap;
+    snap.server_uptime_seconds = static_cast<long long>(elapsed_s);
+    snap.server_started_at = started_wall_;
+    snap.system_uptime_seconds = read_system_uptime_seconds();
+
+    std::lock_guard lock(mutex_);
+    for (const auto& bucket : buckets_) {
+        if (bucket.minute < 0) continue;
+        auto age_min = cur_min - bucket.minute;
+        if (age_min < 0 || age_min >= static_cast<std::int64_t>(minutes_per_day)) continue;
+        snap.last_24h.good += bucket.good;
+        snap.last_24h.bad += bucket.bad;
+        if (age_min < 60) {
+            snap.last_hour.good += bucket.good;
+            snap.last_hour.bad += bucket.bad;
+        }
+    }
+    return snap;
+}
+
 http::response<http::string_body> handle_ui_request(
     const http::request<http::string_body>& request,
     const IpFilter& ip_filter,
+    const ServerMetrics& metrics,
     std::chrono::seconds reload_interval) {
     auto version = request.version() == 10 ? 10u : 11u;
     if (request.method() != http::verb::get && request.method() != http::verb::head) {
@@ -327,11 +431,15 @@ http::response<http::string_body> handle_ui_request(
     auto path = target.substr(0, target.find('?'));
     if (path == "/" || path == "/index.html") {
         auto state = ip_filter.snapshot(reload_interval);
-        return make_response(http::status::ok, version, "text/html; charset=utf-8", render_html(state));
+        auto snap = metrics.snapshot();
+        return make_response(
+            http::status::ok, version, "text/html; charset=utf-8", render_html(state, snap));
     }
     if (path == "/api/state") {
         auto state = ip_filter.snapshot(reload_interval);
-        return make_response(http::status::ok, version, "application/json", render_json(state));
+        auto snap = metrics.snapshot();
+        return make_response(
+            http::status::ok, version, "application/json", render_json(state, snap));
     }
     return make_response(http::status::not_found, version, "text/plain", "Not Found\n");
 }

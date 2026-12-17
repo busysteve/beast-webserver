@@ -67,6 +67,7 @@ struct Config {
     AutoBlacklistConfig auto_blacklist;
     DosConfig dos;
     std::optional<tcp::endpoint> ui_endpoint;
+    bool ui_log = true;
 };
 
 unsigned long long parse_uint_range(
@@ -337,6 +338,17 @@ void load_config(Config& config, const fs::path& path) {
                         parse_uint_range(port_str, 1, 65535, "Expected a port between 1 and 65535"));
                     config.ui_endpoint = tcp::endpoint(net::ip::make_address(ip_str), port);
                 }
+            } else if (directive == "ui_log") {
+                std::string value;
+                if (!(fields >> value))
+                    throw std::runtime_error("Expected ui_log on|off");
+                auto flag = lower(value);
+                if (flag == "on" || flag == "true" || flag == "1")
+                    config.ui_log = true;
+                else if (flag == "off" || flag == "false" || flag == "0")
+                    config.ui_log = false;
+                else
+                    throw std::runtime_error("Expected ui_log on|off");
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -566,10 +578,13 @@ struct CgiRunner {
 template<class Stream>
 net::awaitable<Response> route(
     Stream& stream, beast::flat_buffer& buffer,
-    const Config& config, CgiRunner& cgi_runner,
+    const Config& config, CgiRunner& cgi_runner, ServerMetrics& metrics,
     const Request& request, const ConnectionInfo& connection) {
     const auto error = [&](http::status status) { return error_response(status, request.version()); };
-    const auto on_upgrade = [&](unsigned status) { log_response(request, connection, status); };
+    const auto on_upgrade = [&](unsigned status) {
+        metrics.record_hit(status);
+        log_response(request, connection, status);
+    };
     auto host = host_name(request);
     if (host.empty()) co_return error(http::status::bad_request);
     auto site = config.sites.find(host);
@@ -683,7 +698,8 @@ net::awaitable<Response> route(
 
 template<class Stream, class Body>
 net::awaitable<void> send(Stream& stream, http::response<Body>& response,
-                          const Request& request, const ConnectionInfo& info) {
+                          const Request& request, const ConnectionInfo& info,
+                          ServerMetrics* metrics = nullptr, bool log = true) {
     response.set(http::field::server, "beast-webserver");
     response.keep_alive(false);
     beast::get_lowest_layer(stream).expires_after(15s);
@@ -693,13 +709,15 @@ net::awaitable<void> send(Stream& stream, http::response<Body>& response,
     } else {
         co_await http::async_write(stream, response, net::use_awaitable);
     }
-    log_response(request, info, response.result_int());
+    if (metrics) metrics->record_hit(response.result_int());
+    if (log) log_response(request, info, response.result_int());
 }
 
 template<class Stream>
 net::awaitable<void> serve_http(Stream& stream, const Config& config,
                                 IpFilter& ip_filter, DosGuard& dos_guard,
-                                CgiRunner& cgi_runner, const ConnectionInfo& info,
+                                CgiRunner& cgi_runner, ServerMetrics& metrics,
+                                const ConnectionInfo& info,
                                 std::chrono::steady_clock::time_point read_deadline) {
     auto& transport = beast::get_lowest_layer(stream);
     constexpr std::size_t max_header = 16 * 1024;
@@ -716,7 +734,7 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     auto version = parser.get().version();
     if (!ec && !ip_filter.is_allowed(info.remote_ip)) {
         auto response = error_response(http::status::forbidden, version == 10 ? 10 : 11);
-        co_await send(stream, response, parser.get(), info);
+        co_await send(stream, response, parser.get(), info, &metrics);
         co_return;
     }
     if (!ec && dos_guard.rate_limit_enabled() && !ip_filter.is_whitelisted(info.remote_ip)) {
@@ -724,14 +742,14 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         if (!dos_guard.allow_request(info.remote_ip, retry_after)) {
             auto response = error_response(http::status::too_many_requests, version == 10 ? 10 : 11);
             response.set(http::field::retry_after, std::to_string(retry_after));
-            co_await send(stream, response, parser.get(), info);
+            co_await send(stream, response, parser.get(), info, &metrics);
             co_return;
         }
     }
     if (!ec && parser.get().count(http::field::expect)) {
         if (version != 11 || !beast::iequals(parser.get()[http::field::expect], "100-continue")) {
             auto response = error_response(http::status::expectation_failed, version);
-            co_await send(stream, response, parser.get(), info);
+            co_await send(stream, response, parser.get(), info, &metrics);
             co_return;
         }
         http::response<http::empty_body> interim{http::status::continue_, version};
@@ -750,15 +768,15 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
             if (status == http::status::bad_request)
                 ip_filter.record_offense(info.remote_ip);
             auto response = error_response(status, version == 10 ? 10 : 11);
-            co_await send(stream, response, parser.get(), info);
+            co_await send(stream, response, parser.get(), info, &metrics);
         }
         co_return;
     }
 
     transport.expires_never();
-    auto response = co_await route(stream, buffer, config, cgi_runner, parser.get(), info);
+    auto response = co_await route(stream, buffer, config, cgi_runner, metrics, parser.get(), info);
     if (auto* file = std::get_if<FileResponse>(&response))
-        co_await send(stream, *file, parser.get(), info);
+        co_await send(stream, *file, parser.get(), info, &metrics);
     else if (auto* text = std::get_if<TextResponse>(&response)) {
         auto status = text->result();
 	auto status_class = http::to_status_class( status ); 
@@ -766,13 +784,13 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
 		|| status_class == http::status_class::server_error 
 		|| status_class == http::status_class::unknown )
             ip_filter.record_offense(info.remote_ip);
-        co_await send(stream, *text, parser.get(), info);
+        co_await send(stream, *text, parser.get(), info, &metrics);
     }
 }
 
 net::awaitable<void> serve(tcp::socket socket, const Config& config,
                            IpFilter& ip_filter, DosGuard& dos_guard,
-                           CgiRunner& cgi_runner, bool tls) {
+                           CgiRunner& cgi_runner, ServerMetrics& metrics, bool tls) {
     beast::error_code ep_ec;
     auto local_ep = socket.local_endpoint(ep_ec);
     if (ep_ec) co_return;
@@ -788,20 +806,20 @@ net::awaitable<void> serve(tcp::socket socket, const Config& config,
         co_await stream.async_handshake(ssl::stream_base::server, net::use_awaitable);
         const auto* name = SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name);
         info.tls_name = name ? lower(name) : config.default_tls_name;
-        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, info, read_deadline);
+        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, metrics, info, read_deadline);
         beast::get_lowest_layer(stream).expires_after(2s);
         beast::error_code ignored;
         co_await stream.async_shutdown(net::redirect_error(net::use_awaitable, ignored));
     } else {
         beast::tcp_stream stream(std::move(socket));
-        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, info, read_deadline);
+        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, metrics, info, read_deadline);
         beast::error_code ignored;
         stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
     }
 }
 
 net::awaitable<void> serve_ui(tcp::socket socket, const Config& config,
-                              const IpFilter& ip_filter) {
+                              const IpFilter& ip_filter, const ServerMetrics& metrics) {
     beast::error_code ep_ec;
     auto local_ep = socket.local_endpoint(ep_ec);
     if (ep_ec) co_return;
@@ -828,11 +846,11 @@ net::awaitable<void> serve_ui(tcp::socket socket, const Config& config,
                 ec == http::error::header_limit ? http::status::request_header_fields_too_large :
                 http::status::bad_request;
             auto response = error_response(status, version == 10 ? 10 : 11);
-            co_await send(stream, response, parser.get(), info);
+            co_await send(stream, response, parser.get(), info, nullptr, config.ui_log);
         }
     } else {
-        auto response = handle_ui_request(parser.get(), ip_filter, config.ip_list_interval);
-        co_await send(stream, response, parser.get(), info);
+        auto response = handle_ui_request(parser.get(), ip_filter, metrics, config.ip_list_interval);
+        co_await send(stream, response, parser.get(), info, nullptr, config.ui_log);
     }
     beast::error_code ignored;
     stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
@@ -845,6 +863,7 @@ class Server {
     IpFilter ip_filter_;
     DosGuard dos_guard_;
     CgiRunner cgi_runner_;
+    ServerMetrics metrics_;
     std::counting_semaphore<8> ui_slots_{8};
     net::io_context work_context_;
     net::io_context accept_context_;
@@ -909,7 +928,7 @@ class Server {
                             nullptr, [this](void*) { ui_slots_.release(); });
                         net::co_spawn(
                             strand,
-                            serve_ui(std::move(*socket), config_, ip_filter_),
+                            serve_ui(std::move(*socket), config_, ip_filter_, metrics_),
                             [log_error, ui_lease = std::move(ui_lease)](std::exception_ptr error) {
                                 log_error(error);
                             });
@@ -927,7 +946,7 @@ class Server {
                             net::co_spawn(
                                 strand,
                                 serve(std::move(*socket), config_, ip_filter_, dos_guard_,
-                                      cgi_runner_, kind == ListenerKind::https),
+                                      cgi_runner_, metrics_, kind == ListenerKind::https),
                                 [log_error, lease = std::move(lease)](std::exception_ptr error) {
                                     log_error(error);
                                 });
