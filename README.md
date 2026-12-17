@@ -7,6 +7,22 @@ A small Linux HTTP/1.1 server in C++20. Boost.Asio handles connections and TLS I
 Install a C++20 compiler, CMake 3.20 or newer, Boost 1.78 or newer, and OpenSSL development headers. CGI process management uses Linux with glibc 2.34 or newer.
 
 ```sh
+./build.sh
+./beast-webserver-ctl.sh start example/server.conf
+./beast-webserver-ctl.sh status
+./beast-webserver-ctl.sh restart example/server.conf
+./beast-webserver-ctl.sh stop
+```
+
+To install `beast-webserver`, `beast-webserver-ctl`, and a default config (defaults to `/usr/local/bin` and `/etc/beast-webserver`; pass `--prefix`, `--sysconfdir`, or `--systemd` to customize):
+
+```sh
+sudo ./install.sh
+```
+
+You can also invoke CMake and the binary directly:
+
+```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/beast-webserver example/server.conf

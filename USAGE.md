@@ -33,12 +33,41 @@
 
 ### Build
 
+Use the bundled build script (defaults to a parallel `Release` build in `./build`):
+
+```sh
+./build.sh              # Release build
+./build.sh debug        # Debug build
+./build.sh --clean      # Clean rebuild
+./build.sh clean        # Remove ./build
+```
+
+Or invoke CMake directly:
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
 This produces the `./build/beast-webserver` executable.
+
+### Install
+
+Use `./install.sh` to install `beast-webserver`, `beast-webserver-ctl`, and an example config (existing `server.conf` files are preserved):
+
+```sh
+# System-wide install (/usr/local/bin and /etc/beast-webserver)
+sudo ./install.sh
+
+# System-wide install with systemd service unit
+sudo ./install.sh --systemd
+
+# User-local install (~/.local/bin and ~/.local/etc/beast-webserver)
+./install.sh --prefix "$HOME/.local"
+
+# Uninstall binaries (preserves config files)
+sudo ./install.sh --uninstall
+```
 
 ---
 
@@ -51,6 +80,22 @@ This produces the `./build/beast-webserver` executable.
 ```
 
 `beast-webserver` takes exactly one argument: the path to its configuration file.
+
+### Process Management (`beast-webserver-ctl`)
+
+Use `./beast-webserver-ctl.sh` (installed as `beast-webserver-ctl`) to run and manage the server in the background:
+
+```sh
+./beast-webserver-ctl.sh start example/server.conf
+./beast-webserver-ctl.sh status
+./beast-webserver-ctl.sh restart example/server.conf
+./beast-webserver-ctl.sh stop
+```
+
+- Supports `-c/--config`, `-b/--bin`, `-p/--pidfile`, `-l/--logfile`, and `-t/--timeout` (or environment variables `BEAST_CONFIG`, `BEAST_BIN`, `BEAST_PIDFILE`, `BEAST_LOGFILE`, `BEAST_STOP_TIMEOUT`).
+- `start` validates immediate startup and prints recent log lines on failure.
+- `stop` validates `/proc/<pid>/comm` before signalling, sends `SIGTERM` and waits up to `--timeout` seconds (default `15`) before falling back to `SIGKILL`.
+- `status` exits `0` when running and `3` when stopped.
 
 ### Quick Start (Included Example)
 
