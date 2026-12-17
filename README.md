@@ -110,13 +110,13 @@ Each list file contains one IPv4/IPv6 address or CIDR range (e.g. `192.168.1.0/2
 
 When a client IP matches the blacklist, or when a whitelist is configured and the client IP is not whitelisted, the server responds with `403 Forbidden` and logs `status=403`. Static blacklist entries take precedence over static whitelist entries.
 
-Optional automatic blacklisting temporarily blocks clients that trigger repeated `403`/`404` responses:
+Optional automatic blacklisting temporarily blocks clients that trigger repeated error (`4xx`/`5xx`) responses, and can optionally promote repeat offenders permanently into the configured `ip_blacklist` file:
 
 ```text
-auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS
+auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
 ```
 
-Entries track each client IP's `403`/`404` count and last offense timestamp. If `AGE_SECONDS` elapses since the last `403`/`404` before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client receives `403 Forbidden` for `BLOCK_SECONDS`. Whitelisted IPs take priority and are exempt from auto-blacklisting.
+Entries track each client IP's error count and last offense timestamp. If `AGE_SECONDS` elapses since the last error before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client receives `403 Forbidden` for `BLOCK_SECONDS`. If optional `PERM_COUNT` is set (requires `ip_blacklist`), any IP auto-blocked `PERM_COUNT` times is permanently appended to the `ip_blacklist` file and blocked immediately in memory. Whitelisted IPs take priority and are exempt from auto-blacklisting.
 
 Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting to `127.0.0.1`) to expose a lightweight read-only status UI (`/` for HTML, `/api/state` for JSON) showing webserver and system uptime, rolling 1-hour and 24-hour good vs. bad hit counts (excluding `ui_port` requests), and the live whitelist, blacklist, and auto-blacklist state. Set `ui_log off` to disable access logging for `ui_port` requests.
 

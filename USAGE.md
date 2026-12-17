@@ -320,19 +320,24 @@ Sets the reload interval in seconds for configured `ip_whitelist` and `ip_blackl
 ip_list_interval 30
 ```
 
-#### `auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS`
+#### `auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]`
 
-Enables automatic temporary blacklisting for client IPs that trigger repeated `403` or `404` responses.
+Enables automatic temporary blacklisting for client IPs that trigger repeated `4xx`/`5xx` error responses, with optional permanent promotion into the configured `ip_blacklist` file.
 
 ```text
+# Temporary auto-blocking only
 auto_blacklist 10 300 600
+
+# Permanently append to ip_blacklist after 3 auto-blocks
+auto_blacklist 10 300 600 3
 ```
 
 | Field | Description |
 | --- | --- |
-| `MAX_COUNT` | Number of `403`/`404` responses required to trigger a block (`1`–`100000`). |
-| `AGE_SECONDS` | Seconds after the client's last `403`/`404` before an unblocked entry ages off (`1`–`86400`). |
+| `MAX_COUNT` | Number of error responses required to trigger an auto-block (`1`–`100000`). |
+| `AGE_SECONDS` | Seconds after the client's last error before an unblocked entry ages off (`1`–`86400`). |
 | `BLOCK_SECONDS` | Duration in seconds to block the client with `403 Forbidden` once `MAX_COUNT` is reached (`1`–`604800`). |
+| `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After an IP is auto-blocked `PERM_COUNT` times, it is immediately added to the in-memory blacklist and permanently appended to the `ip_blacklist` file with a UTC timestamp comment. |
 
 #### `ui_port [IP] PORT`
 

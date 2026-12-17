@@ -1,9 +1,12 @@
 #include "ip_filter.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -69,6 +72,15 @@ void add_v6_entry(IpFilter::IpList& list, const std::array<unsigned char, 16>& b
             cidr.network[i] = static_cast<unsigned char>(bytes[i] & cidr.mask[i]);
         list.v6_cidrs.push_back(cidr);
     }
+}
+
+std::string current_utc_iso() {
+    auto now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    std::ostringstream out;
+    out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+    return out.str();
 }
 
 } // namespace
@@ -199,6 +211,65 @@ void IpFilter::configure_auto_blacklist(const AutoBlacklistConfig& config) {
     std::lock_guard lock(auto_mutex_);
     auto_config_ = config;
     auto_blacklist_.clear();
+    auto_block_counts_.clear();
+}
+
+void IpFilter::promote_to_permanent_blacklist(const net::ip::address& normalized,
+                                              unsigned times_blocked) {
+    if (!blacklist_enabled_ || blacklist_path_.empty()) return;
+    const auto ip_str = normalized.to_string();
+    std::lock_guard file_lock(blacklist_file_mutex_);
+
+    bool already_blacklisted = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (blacklist_.contains(normalized)) {
+            already_blacklisted = true;
+        } else {
+            if (normalized.is_v4()) {
+                blacklist_.v4_exact.insert(normalized.to_v4().to_uint());
+            } else {
+                auto bytes = normalized.to_v6().to_bytes();
+                auto pos = std::lower_bound(
+                    blacklist_.v6_exact.begin(), blacklist_.v6_exact.end(), bytes);
+                if (pos == blacklist_.v6_exact.end() || *pos != bytes)
+                    blacklist_.v6_exact.insert(pos, bytes);
+            }
+            blacklist_.entries.push_back(ip_str);
+            blacklist_loaded_at_ = std::chrono::system_clock::now();
+        }
+    }
+    if (already_blacklisted) return;
+
+    try {
+        bool need_leading_newline = false;
+        {
+            std::ifstream check(blacklist_path_, std::ios::binary | std::ios::ate);
+            if (check && check.tellg() > 0) {
+                check.seekg(-1, std::ios::end);
+                char last = '\0';
+                if (check.get(last) && last != '\n') need_leading_newline = true;
+            }
+        }
+        std::ofstream out(blacklist_path_, std::ios::app);
+        if (!out)
+            throw std::runtime_error("Cannot open " + blacklist_path_.string() + " for appending");
+        if (need_leading_newline) out << '\n';
+        out << ip_str << " # auto-blacklisted " << current_utc_iso()
+            << " (" << times_blocked << (times_blocked == 1 ? " block" : " blocks") << ")\n";
+        out.flush();
+        if (!out)
+            throw std::runtime_error("Failed writing to " + blacklist_path_.string());
+        std::osyncstream(std::cerr)
+            << "Auto-blacklist: permanently blacklisted " << ip_str
+            << " in " << blacklist_path_.string()
+            << " after " << times_blocked
+            << (times_blocked == 1 ? " auto-block\n" : " auto-blocks\n");
+    } catch (const std::exception& error) {
+        std::osyncstream(std::cerr)
+            << "Auto-blacklist: failed to persist " << ip_str
+            << " (" << error.what() << "); blocked in memory\n";
+    }
 }
 
 void IpFilter::reload() {
@@ -220,6 +291,7 @@ void IpFilter::reload() {
         }
     }
     if (blacklist_enabled_) {
+        std::lock_guard file_lock(blacklist_file_mutex_);
         try {
             auto updated = parse_file(blacklist_path_);
             auto now = std::chrono::system_clock::now();
@@ -290,6 +362,8 @@ void IpFilter::record_offense(const net::ip::address& address) {
 
     auto now = Clock::now();
     bool newly_blocked = false;
+    bool promote_permanent = false;
+    unsigned times_blocked = 0;
     {
         std::lock_guard lock(auto_mutex_);
         auto it = auto_blacklist_.find(normalized);
@@ -340,12 +414,39 @@ void IpFilter::record_offense(const net::ip::address& address) {
                 newly_blocked = (count == auto_config_.max_count);
             }
         }
+        if (newly_blocked) {
+            auto count_it = auto_block_counts_.find(normalized);
+            if (count_it == auto_block_counts_.end()) {
+                if (auto_block_counts_.size() >= max_auto_blacklist_entries) {
+                    auto victim = std::min_element(
+                        auto_block_counts_.begin(), auto_block_counts_.end(),
+                        [](const auto& a, const auto& b) {
+                            return a.second.second < b.second.second;
+                        });
+                    if (victim != auto_block_counts_.end()) auto_block_counts_.erase(victim);
+                }
+                times_blocked = 1;
+                auto_block_counts_.emplace(normalized, std::make_pair(1u, now));
+            } else {
+                ++count_it->second.first;
+                count_it->second.second = now;
+                times_blocked = count_it->second.first;
+            }
+            if (auto_config_.permanent_after > 0 && blacklist_enabled_ &&
+                times_blocked >= auto_config_.permanent_after) {
+                promote_permanent = true;
+                auto_blacklist_.erase(normalized);
+                auto_block_counts_.erase(normalized);
+            }
+        }
     }
-    if (newly_blocked) {
+    if (promote_permanent) {
+        promote_to_permanent_blacklist(normalized, times_blocked);
+    } else if (newly_blocked) {
         std::osyncstream(std::cerr)
             << "Auto-blacklist: blocking " << normalized.to_string()
             << " for " << auto_config_.block_duration.count()
-            << "s after " << auto_config_.max_count << " 403/404 responses\n";
+            << "s after " << auto_config_.max_count << " error responses\n";
     }
 }
 
@@ -391,9 +492,13 @@ IpFilterState IpFilter::snapshot(std::chrono::seconds reload_interval) const {
                 if (elapsed >= limit) continue;
                 auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
                 auto remaining_s = std::chrono::duration_cast<std::chrono::seconds>(limit - elapsed).count();
+                unsigned block_count = 0;
+                if (auto bc = auto_block_counts_.find(ip); bc != auto_block_counts_.end())
+                    block_count = bc->second.first;
                 state.auto_entries.push_back({
                     ip.to_string(),
                     count,
+                    block_count,
                     blocked,
                     elapsed_s < 0 ? 0 : elapsed_s,
                     remaining_s < 0 ? 0 : remaining_s

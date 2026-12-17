@@ -18,11 +18,13 @@ struct AutoBlacklistConfig {
     unsigned max_count = 0;
     std::chrono::seconds age{0};
     std::chrono::seconds block_duration{0};
+    unsigned permanent_after = 0;
 };
 
 struct AutoBlacklistEntryState {
     std::string ip;
     unsigned count = 0;
+    unsigned block_count = 0;
     bool blocked = false;
     long long seconds_since_last = 0;
     long long seconds_remaining = 0;
@@ -88,11 +90,15 @@ private:
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t max_auto_blacklist_entries = 65536;
 
+    void promote_to_permanent_blacklist(const boost::asio::ip::address& normalized,
+                                        unsigned times_blocked);
+
     std::filesystem::path whitelist_path_;
     std::filesystem::path blacklist_path_;
     bool whitelist_enabled_ = false;
     bool blacklist_enabled_ = false;
     mutable std::shared_mutex mutex_;
+    std::mutex blacklist_file_mutex_;
     IpList whitelist_;
     IpList blacklist_;
     std::chrono::system_clock::time_point whitelist_loaded_at_{};
@@ -103,4 +109,5 @@ private:
     AutoBlacklistConfig auto_config_;
     mutable std::mutex auto_mutex_;
     std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> auto_blacklist_;
+    std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> auto_block_counts_;
 };

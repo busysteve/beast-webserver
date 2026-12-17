@@ -302,24 +302,27 @@ void load_config(Config& config, const fs::path& path) {
                 config.ip_list_interval = std::chrono::seconds(parse_uint_range(
                     seconds_str, 1, 86400, "Expected an IP list reload interval in seconds (1-86400)"));
             } else if (directive == "auto_blacklist") {
-                std::string max_str, age_str, block_str;
+                std::string max_str, age_str, block_str, perm_str;
+                constexpr const char* auto_msg =
+                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), BLOCK_SECONDS (1-604800), and optional PERM_COUNT (1-1000)";
                 if (!(fields >> max_str >> age_str >> block_str))
-                    throw std::runtime_error(
-                        "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
-                auto max_count = static_cast<unsigned>(parse_uint_range(
-                    max_str, 1, 100000,
-                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)"));
-                auto age_seconds = parse_uint_range(
-                    age_str, 1, 86400,
-                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
-                auto block_seconds = parse_uint_range(
-                    block_str, 1, 604800,
-                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
+                    throw std::runtime_error(auto_msg);
+                auto max_count = static_cast<unsigned>(parse_uint_range(max_str, 1, 100000, auto_msg));
+                auto age_seconds = parse_uint_range(age_str, 1, 86400, auto_msg);
+                auto block_seconds = parse_uint_range(block_str, 1, 604800, auto_msg);
+                unsigned permanent_after = 0;
+                if (fields >> perm_str) {
+                    if (perm_str != "-") {
+                        permanent_after = static_cast<unsigned>(
+                            parse_uint_range(perm_str, 1, 1000, auto_msg));
+                    }
+                }
                 config.auto_blacklist = {
                     true,
                     max_count,
                     std::chrono::seconds(age_seconds),
-                    std::chrono::seconds(block_seconds)
+                    std::chrono::seconds(block_seconds),
+                    permanent_after
                 };
             } else if (directive == "ui_port") {
                 std::string first, second;
@@ -387,6 +390,8 @@ void load_config(Config& config, const fs::path& path) {
     for (const auto& [endpoint, tls] : config.listeners)
         if (tls && !config.default_tls)
             throw std::runtime_error("HTTPS requires a site with a certificate");
+    if (config.auto_blacklist.permanent_after > 0 && config.ip_blacklist.empty())
+        throw std::runtime_error("auto_blacklist permanent ban requires ip_blacklist to be configured");
 }
 
 std::string host_name(const Request& request) {

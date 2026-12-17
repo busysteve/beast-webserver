@@ -144,6 +144,7 @@ std::string render_json(const IpFilterState& state, const MetricsSnapshot& metri
         << "\"max_count\":" << state.auto_config.max_count << ","
         << "\"age_seconds\":" << state.auto_config.age.count() << ","
         << "\"block_seconds\":" << state.auto_config.block_duration.count() << ","
+        << "\"permanent_after\":" << state.auto_config.permanent_after << ","
         << "\"entries\":[";
     for (std::size_t i = 0; i < state.auto_entries.size(); ++i) {
         if (i > 0) out << ',';
@@ -151,6 +152,7 @@ std::string render_json(const IpFilterState& state, const MetricsSnapshot& metri
         out << "{"
             << "\"ip\":" << escape_json(entry.ip) << ","
             << "\"count\":" << entry.count << ","
+            << "\"block_count\":" << entry.block_count << ","
             << "\"blocked\":" << (entry.blocked ? "true" : "false") << ","
             << "\"seconds_since_last\":" << entry.seconds_since_last << ","
             << "\"seconds_remaining\":" << entry.seconds_remaining
@@ -302,21 +304,31 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
         out << "<p class=\"empty\">Not configured.</p>";
     } else {
         out << "<dl class=\"meta\">"
-            << "<div><dt>Max 403/404 count</dt><dd>" << state.auto_config.max_count << "</dd></div>"
+            << "<div><dt>Max error count</dt><dd>" << state.auto_config.max_count << "</dd></div>"
             << "<div><dt>Age-off window</dt><dd>" << state.auto_config.age.count() << "s</dd></div>"
             << "<div><dt>Block duration</dt><dd>" << state.auto_config.block_duration.count() << "s</dd></div>"
+            << "<div><dt>Permanent ban</dt><dd>"
+            << (state.auto_config.permanent_after > 0
+                    ? ("After " + std::to_string(state.auto_config.permanent_after) +
+                       (state.auto_config.permanent_after == 1 ? " auto-block" : " auto-blocks"))
+                    : "Disabled")
+            << "</dd></div>"
             << "</dl>";
         if (state.auto_entries.empty()) {
             out << "<p class=\"empty\">No active tracked or blocked clients.</p>";
         } else {
             out << "<table><thead><tr>"
-                << "<th>Client IP</th><th>Status</th><th>403/404 Count</th>"
+                << "<th>Client IP</th><th>Status</th><th>Error Count</th><th>Auto-Blocks</th>"
                 << "<th>Last Offense</th><th>Expires</th></tr></thead><tbody>";
             for (const auto& entry : state.auto_entries) {
                 out << "<tr><td><code>" << escape_html(entry.ip) << "</code></td>"
                     << "<td><span class=\"badge " << (entry.blocked ? "bad" : "warn") << "\">"
                     << (entry.blocked ? "BLOCKED" : "TRACKING") << "</span></td>"
                     << "<td>" << entry.count << " / " << state.auto_config.max_count << "</td>"
+                    << "<td>" << entry.block_count;
+                if (state.auto_config.permanent_after > 0)
+                    out << " / " << state.auto_config.permanent_after;
+                out << "</td>"
                     << "<td>" << escape_html(format_duration(entry.seconds_since_last)) << " ago</td>"
                     << "<td>" << (entry.blocked ? "Unblocks in " : "Ages off in ")
                     << escape_html(format_duration(entry.seconds_remaining)) << "</td></tr>";
