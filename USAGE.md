@@ -376,11 +376,30 @@ ui_port ::1 9090
 
 #### `ui_log on|off`
 
-Controls whether requests handled by `ui_port` are written to the `stderr` access log (default: `on`; accepts `on`/`true`/`1` or `off`/`false`/`0`).
+Controls whether requests handled by `ui_port` are written to the access log (default: `on`; accepts `on`/`true`/`1` or `off`/`false`/`0`).
 
 ```text
 ui_log off
 ```
+
+#### `logfile PATH [MAX_SIZE [MAX_FILES]]`
+
+Optional. Redirects access and operational logs from `stderr` to a rolling log file at `PATH` (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to log to `stderr`). Parent directories are created automatically at startup.
+
+```text
+# Default rolling limits: 10 MiB max size, keep 5 rotated backups (.1 .. .5)
+logfile /var/log/beast-webserver/server.log
+
+# Custom size and backup count (plain integer defaults to MiB; supports B, K, M, G suffixes)
+logfile /var/log/beast-webserver/server.log 50M 10
+logfile logs/server.log 512K 3
+```
+
+| Field | Description |
+| --- | --- |
+| `PATH` | Log file path and filename, or `-` for `stderr`. |
+| `MAX_SIZE` | Optional size threshold before rolling (`1K`–`10G`; plain integer = MiB, default `10M`). |
+| `MAX_FILES` | Optional number of rotated backups (`PATH.1` .. `PATH.N`) to retain (`0`–`100`, default `5`; `0` truncates in place). |
 
 ---
 
@@ -628,7 +647,7 @@ printf 'Created!\n'
 
 ## Logging and Diagnostics
 
-All log output is written to `stderr`.
+By default all log output is written to `stderr`. When `logfile PATH [MAX_SIZE [MAX_FILES]]` is configured, access and operational logs are written to `PATH` and automatically rotated (`PATH` → `PATH.1` → … → `PATH.N`) whenever writing a line would exceed `MAX_SIZE`. If writing to the log file fails at runtime, output falls back to `stderr`. Startup configuration errors (before logging is configured) and CGI script `stderr` continue to write to `stderr`.
 
 ### Access Log Format
 

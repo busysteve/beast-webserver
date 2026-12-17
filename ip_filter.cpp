@@ -1,4 +1,5 @@
 #include "ip_filter.hpp"
+#include "logger.hpp"
 
 #include <algorithm>
 #include <ctime>
@@ -260,15 +261,12 @@ void IpFilter::promote_to_permanent_blacklist(const net::ip::address& normalized
         out.flush();
         if (!out)
             throw std::runtime_error("Failed writing to " + blacklist_path_.string());
-        std::osyncstream(std::cerr)
-            << "Auto-blacklist: permanently blacklisted " << ip_str
-            << " in " << blacklist_path_.string()
-            << " after " << times_blocked
-            << (times_blocked == 1 ? " auto-block\n" : " auto-blocks\n");
+        log_line("Auto-blacklist: permanently blacklisted " + ip_str +
+                 " in " + blacklist_path_.string() + " after " + std::to_string(times_blocked) +
+                 (times_blocked == 1 ? " auto-block" : " auto-blocks"));
     } catch (const std::exception& error) {
-        std::osyncstream(std::cerr)
-            << "Auto-blacklist: failed to persist " << ip_str
-            << " (" << error.what() << "); blocked in memory\n";
+        log_line("Auto-blacklist: failed to persist " + ip_str +
+                 " (" + error.what() + "); blocked in memory");
     }
 }
 
@@ -286,8 +284,7 @@ void IpFilter::reload() {
                 std::unique_lock lock(mutex_);
                 whitelist_last_error_ = error.what();
             }
-            std::osyncstream(std::cerr)
-                << "IP whitelist reload failed (" << error.what() << "); keeping previous list\n";
+            log_line(std::string("IP whitelist reload failed (") + error.what() + "); keeping previous list");
         }
     }
     if (blacklist_enabled_) {
@@ -304,8 +301,7 @@ void IpFilter::reload() {
                 std::unique_lock lock(mutex_);
                 blacklist_last_error_ = error.what();
             }
-            std::osyncstream(std::cerr)
-                << "IP blacklist reload failed (" << error.what() << "); keeping previous list\n";
+            log_line(std::string("IP blacklist reload failed (") + error.what() + "); keeping previous list");
         }
     }
 }
@@ -451,10 +447,9 @@ void IpFilter::record_offense(const net::ip::address& address) {
     if (promote_permanent) {
         promote_to_permanent_blacklist(normalized, times_blocked);
     } else if (newly_blocked) {
-        std::osyncstream(std::cerr)
-            << "Auto-blacklist: blocking " << normalized.to_string()
-            << " for " << auto_config_.block_duration.count()
-            << "s after " << auto_config_.max_count << " error responses\n";
+        log_line("Auto-blacklist: blocking " + normalized.to_string() +
+                 " for " + std::to_string(auto_config_.block_duration.count()) +
+                 "s after " + std::to_string(auto_config_.max_count) + " error responses");
     }
 }
 

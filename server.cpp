@@ -1,6 +1,7 @@
 #include "cgi.hpp"
 #include "dos_guard.hpp"
 #include "ip_filter.hpp"
+#include "logger.hpp"
 #include "proxy.hpp"
 #include "ui.hpp"
 
@@ -68,6 +69,7 @@ struct Config {
     bool block_close = false;
     unsigned block_status = 403;
     DosConfig dos;
+    LogConfig log;
     std::optional<tcp::endpoint> ui_endpoint;
     bool ui_log = true;
 };
@@ -92,6 +94,37 @@ std::string lower(std::string_view value) {
     for (char& c : result)
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     return result;
+}
+
+std::uint64_t parse_log_size(std::string_view text) {
+    constexpr const char* msg =
+        "Expected logfile max size (1K-10G, e.g. 10, 10M, 512K, 1G, 4096B)";
+    if (text.empty()) throw std::runtime_error(msg);
+    std::size_t digits_end = 0;
+    while (digits_end < text.size() && text[digits_end] >= '0' && text[digits_end] <= '9')
+        ++digits_end;
+    if (digits_end == 0) throw std::runtime_error(msg);
+
+    auto suffix = lower(text.substr(digits_end));
+    std::uint64_t multiplier = 1024ULL * 1024ULL;
+    if (suffix == "b") {
+        multiplier = 1ULL;
+    } else if (suffix == "k" || suffix == "kb") {
+        multiplier = 1024ULL;
+    } else if (suffix.empty() || suffix == "m" || suffix == "mb") {
+        multiplier = 1024ULL * 1024ULL;
+    } else if (suffix == "g" || suffix == "gb") {
+        multiplier = 1024ULL * 1024ULL * 1024ULL;
+    } else {
+        throw std::runtime_error(msg);
+    }
+
+    constexpr std::uint64_t min_bytes = 1024ULL;
+    constexpr std::uint64_t max_bytes = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+    auto count = parse_uint_range(text.substr(0, digits_end), 1, max_bytes / multiplier, msg);
+    std::uint64_t total = static_cast<std::uint64_t>(count) * multiplier;
+    if (total < min_bytes || total > max_bytes) throw std::runtime_error(msg);
+    return total;
 }
 
 bool hostname(std::string_view name) {
@@ -367,6 +400,24 @@ void load_config(Config& config, const fs::path& path) {
                     config.ui_log = false;
                 else
                     throw std::runtime_error("Expected ui_log on|off");
+            } else if (directive == "logfile") {
+                std::string file, size_str, count_str;
+                if (!(fields >> std::quoted(file)) || file.empty())
+                    throw std::runtime_error("Expected logfile PATH [MAX_SIZE [MAX_FILES]]");
+                if (file == "-") {
+                    config.log = {};
+                } else {
+                    LogConfig log_cfg;
+                    log_cfg.path = base / file;
+                    if (fields >> size_str) {
+                        log_cfg.max_bytes = parse_log_size(size_str);
+                        if (fields >> count_str) {
+                            log_cfg.max_files = static_cast<unsigned>(parse_uint_range(
+                                count_str, 0, 100, "Expected logfile MAX_FILES (0-100)"));
+                        }
+                    }
+                    config.log = std::move(log_cfg);
+                }
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
             }
@@ -510,10 +561,12 @@ void log_closed(const std::string& remote_address, bool tls) {
     const auto now = std::time(nullptr);
     std::tm utc{};
     gmtime_r(&now, &utc);
-    std::osyncstream(std::cerr) << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
+    std::ostringstream out;
+    out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
         << " client=" << remote_address
         << " protocol=" << (tls ? "https" : "http")
-        << " host=\"-\" method=\"-\" path=\"-\" status=close\n";
+        << " host=\"-\" method=\"-\" path=\"-\" status=close";
+    log_line(out.str());
 }
 
 void log_response(const Request& request, const ConnectionInfo& info, unsigned status) {
@@ -522,13 +575,15 @@ void log_response(const Request& request, const ConnectionInfo& info, unsigned s
     gmtime_r(&now, &utc);
     const std::string_view target = request.target();
     const auto path = target.substr(0, target.find('?'));
-    std::osyncstream(std::cerr) << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
+    std::ostringstream out;
+    out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
         << " client=" << info.remote_address
         << " protocol=" << (info.tls_name.empty() ? "http" : "https")
         << " host=" << std::quoted(log_field(request[http::field::host]))
         << " method=" << std::quoted(log_field(request.method_string()))
         << " path=" << std::quoted(log_field(path))
-        << " status=" << status << '\n';
+        << " status=" << status;
+    log_line(out.str());
 }
 
 bool valid_proxy_target(std::string_view target, http::verb method) {
@@ -974,7 +1029,7 @@ class Server {
                     } catch (const boost::system::system_error&) {
                         // Peer disconnects, TLS errors and timeouts end this session.
                     } catch (const std::exception& failure) {
-                        std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
+                        log_line(std::string("Session: ") + failure.what());
                     }
                 };
                 if (kind == ListenerKind::ui) {
@@ -1024,7 +1079,7 @@ class Server {
                 }
             } else {
                 if (ec == net::error::operation_aborted) return;
-                std::osyncstream(std::cerr) << "Accept: " << ec.message() << '\n';
+                log_line("Accept: " + ec.message());
                 auto timer = std::make_shared<net::steady_timer>(accept_context_, 1s);
                 timer->async_wait([this, &listener, kind, timer](beast::error_code timer_error) {
                     if (!timer_error) accept(listener, kind);
@@ -1040,6 +1095,7 @@ public:
         : config_(config),
           cgi_runner_(config.dos.threads),
           work_context_(static_cast<int>(config.dos.threads)) {
+        Logger::instance().configure(config_.log);
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
         ip_filter_.configure_auto_blacklist(config_.auto_blacklist);
         dos_guard_.configure(config_.dos);
@@ -1051,7 +1107,9 @@ public:
             listener->listen();
             accept(*listener, tls ? ListenerKind::https : ListenerKind::http);
             listeners_.push_back(std::move(listener));
-            std::cerr << (tls ? "HTTPS " : "HTTP ") << endpoint << '\n';
+            std::ostringstream out;
+            out << (tls ? "HTTPS " : "HTTP ") << endpoint;
+            log_line(out.str());
         }
         if (config_.ui_endpoint) {
             const auto& endpoint = *config_.ui_endpoint;
@@ -1062,7 +1120,9 @@ public:
             listener->listen();
             accept(*listener, ListenerKind::ui);
             listeners_.push_back(std::move(listener));
-            std::cerr << "UI " << endpoint << '\n';
+            std::ostringstream out;
+            out << "UI " << endpoint;
+            log_line(out.str());
         }
         schedule_ip_reload();
         schedule_auto_blacklist_prune();
@@ -1087,6 +1147,7 @@ public:
                 for (auto& worker : threads)
                     if (worker.joinable()) worker.join();
                 self.cgi_runner_.stop_and_join();
+                Logger::instance().close();
             }
         } shutdown{*this, work_guard, workers};
 
@@ -1097,7 +1158,7 @@ public:
                         work_context_.run();
                         break;
                     } catch (const std::exception& failure) {
-                        std::osyncstream(std::cerr) << "Worker: " << failure.what() << '\n';
+                        log_line(std::string("Worker: ") + failure.what());
                     }
                 }
             });

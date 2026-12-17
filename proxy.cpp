@@ -1,4 +1,5 @@
 #include "proxy.hpp"
+#include "logger.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/asio/cancel_after.hpp>
@@ -429,19 +430,16 @@ net::awaitable<ProxyResult> run_proxy_impl(
             if (ec == beast::error::timeout) timed_out = true;
         }
     } catch (const std::exception& failure) {
-        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                    << ": " << failure.what() << '\n';
+        log_line("Proxy " + upstream.host + ":" + upstream.port + ": " + failure.what());
         co_return ProxyResult{false, proxy_error(http::status::bad_gateway, client_version)};
     }
 
     if (timed_out) {
-        std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                    << ": timed out\n";
+        log_line("Proxy " + upstream.host + ":" + upstream.port + ": timed out");
         co_return ProxyResult{false, proxy_error(http::status::gateway_timeout, client_version)};
     }
 
-    std::osyncstream(std::cerr) << "Proxy " << upstream.host << ':' << upstream.port
-                                << ": " << ec.message() << '\n';
+    log_line("Proxy " + upstream.host + ":" + upstream.port + ": " + ec.message());
     co_return ProxyResult{false, proxy_error(http::status::bad_gateway, client_version)};
 }
 } // namespace
