@@ -761,12 +761,10 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         co_await send(stream, *file, parser.get(), info);
     else if (auto* text = std::get_if<TextResponse>(&response)) {
         auto status = text->result();
-        if ( 		status == http::status::bad_request || 
-			status == http::status::unauthorized || 
-			status == http::status::bad_gateway || 
-			status == http::status::not_found || 
-			status == http::status::forbidden
-			)
+	auto status_class = http::to_status_class( status ); 
+        if ( status_class == http::status_class::client_error 
+		|| status_class == http::status_class::server_error 
+		|| status_class == http::status_class::unknown )
             ip_filter.record_offense(info.remote_ip);
         co_await send(stream, *text, parser.get(), info);
     }
