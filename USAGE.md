@@ -211,6 +211,46 @@ Sets the upstream deadline in seconds for all `proxy` and `route` requests (defa
 proxy_timeout 300
 ```
 
+#### `threads COUNT`
+
+Sets the number of async worker threads driving client I/O (default: `8`, allowed range: `1`–`256`). Connections are scheduled cooperatively on per-connection strands across this pool so slow clients or WebSockets cannot starve worker threads, while blocking CGI scripts run on a separate bounded CGI worker pool.
+
+```text
+threads 16
+```
+
+#### `max_connections COUNT`
+
+Sets the global maximum number of concurrent HTTP/HTTPS client connections (default: `128`, allowed range: `1`–`10000`). Excess connections are closed immediately on accept. (The optional `ui_port` listener has its own dedicated 8-connection pool so public floods cannot lock out the local UI.)
+
+```text
+max_connections 512
+```
+
+#### `max_connections_per_ip COUNT`
+
+Sets the maximum number of concurrent HTTP/HTTPS connections allowed from any single client IP (default: `16`, allowed range: `1`–`1000`). Excess connections from that IP are closed immediately on accept before TLS handshakes or buffer allocation.
+
+```text
+max_connections_per_ip 20
+```
+
+#### `read_timeout SECONDS`
+
+Sets the total deadline in seconds for completing the TLS handshake plus reading the full HTTP request headers and body (default: `10`, allowed range: `1`–`300`). Enforced as a single end-to-end deadline to defeat Slowloris and slow-POST attacks.
+
+```text
+read_timeout 10
+```
+
+#### `rate_limit MAX_REQUESTS WINDOW_SECONDS`
+
+Optional. Enables per-IP token-bucket request rate limiting (`MAX_REQUESTS`: `1`–`100000`, `WINDOW_SECONDS`: `1`–`3600`). Clients exceeding the limit receive `429 Too Many Requests` with a `Retry-After` header. Explicitly whitelisted IPs (`ip_whitelist`) are exempt.
+
+```text
+rate_limit 60 10
+```
+
 #### `ip_whitelist FILE`
 
 Sets the path to a separate IP whitelist file (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to disable). When configured, only client IPs matching an entry in this file are allowed; all other IPs receive `403 Forbidden`.
@@ -554,8 +594,10 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `413 Payload Too Large` | Request body exceeds 1 MiB. |
 | `417 Expectation Failed` | Unsupported `Expect` header value or `Expect` sent with HTTP/1.0. |
 | `421 Misdirected Request` | HTTP `Host` header on an HTTPS connection does not match the SNI-selected site. |
+| `429 Too Many Requests` | Client IP exceeded the configured `rate_limit` (includes `Retry-After` header). |
 | `431 Request Header Fields Too Large` | Request headers exceed 16 KiB. |
 | `502 Bad Gateway` | CGI failure (non-zero exit, invalid headers, output > 8 MiB) or upstream proxy error (DNS/connect/TLS/protocol/size-limit failure, or unexpected `101` upgrade). |
+| `503 Service Unavailable` | Concurrent CGI execution pool is saturated. |
 | `504 Gateway Timeout` | CGI execution exceeded 10 seconds, or reverse proxy upstream exceeded `proxy_timeout` (default 15 seconds). |
 
 ---
@@ -566,15 +608,19 @@ These values are compiled into the server and are not currently configurable at 
 
 | Setting | Value |
 | --- | --- |
-| Worker threads | `8` |
-| Max concurrent connections | `32` (excess connections are immediately closed) |
+| Worker threads | `8` default (configurable via `threads`, `1`–`256`) |
+| Max concurrent connections | `128` default (configurable via `max_connections`, `1`–`10000`; excess closed immediately) |
+| Max concurrent connections per IP | `16` default (configurable via `max_connections_per_ip`, `1`–`1000`; excess closed immediately) |
+| Dedicated UI listener connections | `8` (isolated from public `max_connections`) |
 | Persistent connections (keep-alive) | Disabled (`Connection: close` after every request) |
 | Client request header size limit | `16 KiB` |
 | Client request body size limit | `1 MiB` |
-| Client TLS handshake timeout | `15 s` |
-| Client request read timeout | `15 s` |
+| Client TLS handshake + request read timeout | `10 s` total default (configurable via `read_timeout`, `1`–`300 s`) |
 | Client response write timeout | `15 s` |
+| TLS renegotiation & compression | Disabled (`SSL_OP_NO_RENEGOTIATION`, `SSL_OP_NO_COMPRESSION`) |
 | TLS shutdown timeout (client & upstream) | `2 s` |
+| Auto-blacklist / rate-limit map memory cap | `65,536` entries each (with expiration pruning & eviction) |
+| IP list file size cap | `16 MiB` |
 | CGI execution timeout | `10 s` |
 | CGI stdout total limit | `8 MiB` |
 | CGI response header block limit | `16 KiB` |

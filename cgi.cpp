@@ -118,10 +118,36 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
     for (auto& entry : env) environment.push_back(entry.data());
     environment.push_back(nullptr);
 
+    int input_fd = fileno(input.get());
+    int dup_input_fd = -1;
+    auto close_dup_input = [&] {
+        if (dup_input_fd >= 0) close(dup_input_fd);
+    };
+    struct FdGuard {
+        int& fd;
+        ~FdGuard() { if (fd >= 0) close(fd); }
+    } input_guard{dup_input_fd};
+    if (input_fd < 3) {
+        dup_input_fd = fcntl(input_fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_input_fd < 0)
+            throw std::system_error(errno, std::generic_category(), "fcntl");
+        input_fd = dup_input_fd;
+    }
+
     Pipe output;
+    int dup_output_fd = -1;
+    FdGuard output_guard{dup_output_fd};
+    int write_fd = output.fd[1];
+    if (write_fd < 3) {
+        dup_output_fd = fcntl(write_fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_output_fd < 0)
+            throw std::system_error(errno, std::generic_category(), "fcntl");
+        write_fd = dup_output_fd;
+    }
+
     SpawnSettings settings;
-    check(posix_spawn_file_actions_adddup2(&settings.files, fileno(input.get()), STDIN_FILENO));
-    check(posix_spawn_file_actions_adddup2(&settings.files, output.fd[1], STDOUT_FILENO));
+    check(posix_spawn_file_actions_adddup2(&settings.files, input_fd, STDIN_FILENO));
+    check(posix_spawn_file_actions_adddup2(&settings.files, write_fd, STDOUT_FILENO));
     check(posix_spawn_file_actions_addchdir_np(&settings.files, cgi.script.parent_path().c_str()));
     check(posix_spawn_file_actions_addclosefrom_np(&settings.files, 3));
     check(posix_spawnattr_setpgroup(&settings.attributes, 0));
@@ -134,6 +160,12 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
     check(posix_spawn(&pid, executable.c_str(), &settings.files, &settings.attributes,
                      args, environment.data()));
     child.pid = pid;
+    if (dup_output_fd >= 0) {
+        close(dup_output_fd);
+        dup_output_fd = -1;
+    }
+    close_dup_input();
+    dup_input_fd = -1;
     output.close_writer();
 
     const auto deadline = Clock::now() + 10s;
@@ -172,7 +204,9 @@ http::response<http::string_body> parse_output(const std::string& output, unsign
         header_end = crlf_end;
         delimiter_size = 4;
     }
-    if (header_end > 16 * 1024) throw std::runtime_error("Invalid CGI headers");
+    if (header_end == output.npos || header_end > 16 * 1024 ||
+        header_end + delimiter_size > output.size())
+        throw std::runtime_error("Invalid CGI headers");
 
     http::response<http::string_body> response{http::status::ok, version};
     std::string_view headers(output.data(), header_end);

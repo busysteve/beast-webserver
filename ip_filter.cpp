@@ -102,6 +102,10 @@ IpFilter::IpList IpFilter::parse_file(const fs::path& path) {
     std::error_code fs_ec;
     if (fs::is_directory(path, fs_ec))
         throw std::runtime_error("Cannot open " + path.string() + ": is a directory");
+    constexpr std::uintmax_t max_list_file_bytes = 16 * 1024 * 1024;
+    auto size = fs::file_size(path, fs_ec);
+    if (!fs_ec && size > max_list_file_bytes)
+        throw std::runtime_error("IP list file " + path.string() + " exceeds 16 MiB limit");
 
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open " + path.string());
@@ -242,6 +246,13 @@ bool IpFilter::auto_blacklist_enabled() const {
     return auto_config_.enabled;
 }
 
+bool IpFilter::is_whitelisted(const net::ip::address& address) const {
+    if (!whitelist_enabled_) return false;
+    auto normalized = normalize_address(address);
+    std::shared_lock lock(mutex_);
+    return whitelist_.contains(normalized);
+}
+
 bool IpFilter::is_allowed(const net::ip::address& address) {
     if (!whitelist_enabled_ && !blacklist_enabled_ && !auto_config_.enabled) return true;
     auto normalized = normalize_address(address);
@@ -283,6 +294,32 @@ void IpFilter::record_offense(const net::ip::address& address) {
         std::lock_guard lock(auto_mutex_);
         auto it = auto_blacklist_.find(normalized);
         if (it == auto_blacklist_.end()) {
+            if (auto_blacklist_.size() >= max_auto_blacklist_entries) {
+                std::erase_if(auto_blacklist_, [&](const auto& entry) {
+                    const auto& [cnt, ts] = entry.second;
+                    return cnt >= auto_config_.max_count
+                        ? (now - ts >= auto_config_.block_duration)
+                        : (now - ts >= auto_config_.age);
+                });
+            }
+            if (auto_blacklist_.size() >= max_auto_blacklist_entries) {
+                auto victim = auto_blacklist_.end();
+                for (auto cand = auto_blacklist_.begin(); cand != auto_blacklist_.end(); ++cand) {
+                    bool cand_blocked = cand->second.first >= auto_config_.max_count;
+                    if (victim == auto_blacklist_.end()) {
+                        victim = cand;
+                        continue;
+                    }
+                    bool victim_blocked = victim->second.first >= auto_config_.max_count;
+                    if (!cand_blocked && victim_blocked) {
+                        victim = cand;
+                    } else if (cand_blocked == victim_blocked &&
+                               cand->second.second < victim->second.second) {
+                        victim = cand;
+                    }
+                }
+                if (victim != auto_blacklist_.end()) auto_blacklist_.erase(victim);
+            }
             auto_blacklist_.emplace(normalized, std::make_pair(1u, now));
             newly_blocked = (auto_config_.max_count == 1);
         } else {

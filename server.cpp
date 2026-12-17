@@ -1,4 +1,5 @@
 #include "cgi.hpp"
+#include "dos_guard.hpp"
 #include "ip_filter.hpp"
 #include "proxy.hpp"
 #include "ui.hpp"
@@ -18,11 +19,13 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
 #include <sstream>
 #include <stdexcept>
 #include <syncstream>
+#include <thread>
 #include <variant>
 
 namespace net = boost::asio;
@@ -62,8 +65,24 @@ struct Config {
     fs::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
+    DosConfig dos;
     std::optional<tcp::endpoint> ui_endpoint;
 };
+
+unsigned long long parse_uint_range(
+    std::string_view text, unsigned long long min_val, unsigned long long max_val,
+    const char* message) {
+    if (text.empty()) throw std::runtime_error(message);
+    unsigned long long value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') throw std::runtime_error(message);
+        if (value > (max_val - static_cast<unsigned long long>(c - '0')) / 10)
+            throw std::runtime_error(message);
+        value = value * 10 + static_cast<unsigned long long>(c - '0');
+    }
+    if (value < min_val || value > max_val) throw std::runtime_error(message);
+    return value;
+}
 
 std::string lower(std::string_view value) {
     std::string result(value);
@@ -103,7 +122,7 @@ void configure_server_tls(Config& config, Site& site, const std::string& name,
     auto* context = site.tls->native_handle();
     if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
         throw std::runtime_error("Could not set minimum TLS version");
-    SSL_CTX_set_options(context, SSL_OP_NO_TICKET);
+    SSL_CTX_set_options(context, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
     site.tls->use_certificate_chain_file((base / certificate).string());
     site.tls->use_private_key_file((base / key).string(), ssl::context::pem);
@@ -160,10 +179,11 @@ void load_config(Config& config, const fs::path& path) {
         if (!(fields >> directive) || directive.starts_with('#')) continue;
         try {
             if (directive == "http" || directive == "https") {
-                std::string address;
-                unsigned port;
-                if (!(fields >> address >> port) || port == 0 || port > 65535)
+                std::string address, port_str;
+                if (!(fields >> address >> port_str))
                     throw std::runtime_error("Expected an IP address and a port");
+                auto port = static_cast<unsigned short>(
+                    parse_uint_range(port_str, 1, 65535, "Expected an IP address and a port"));
                 config.listeners.emplace_back(tcp::endpoint(net::ip::make_address(address), port),
                                               directive == "https");
             } else if (directive == "site") {
@@ -220,10 +240,50 @@ void load_config(Config& config, const fs::path& path) {
                 };
                 pending_routes.push_back({number, std::move(name), std::move(entry)});
             } else if (directive == "proxy_timeout") {
-                unsigned seconds;
-                if (!(fields >> seconds) || seconds == 0 || seconds > 3600)
+                std::string seconds_str;
+                if (!(fields >> seconds_str))
                     throw std::runtime_error("Expected a proxy timeout in seconds (1-3600)");
+                auto seconds = parse_uint_range(
+                    seconds_str, 1, 3600, "Expected a proxy timeout in seconds (1-3600)");
                 config.proxy_timeout = std::chrono::seconds(seconds);
+            } else if (directive == "threads") {
+                std::string count_str;
+                if (!(fields >> count_str))
+                    throw std::runtime_error("Expected thread count (1-256)");
+                config.dos.threads = static_cast<unsigned>(
+                    parse_uint_range(count_str, 1, 256, "Expected thread count (1-256)"));
+            } else if (directive == "max_connections") {
+                std::string count_str;
+                if (!(fields >> count_str))
+                    throw std::runtime_error("Expected max_connections (1-10000)");
+                config.dos.max_connections = static_cast<std::size_t>(
+                    parse_uint_range(count_str, 1, 10000, "Expected max_connections (1-10000)"));
+            } else if (directive == "max_connections_per_ip") {
+                std::string count_str;
+                if (!(fields >> count_str))
+                    throw std::runtime_error("Expected max_connections_per_ip (1-1000)");
+                config.dos.max_connections_per_ip = static_cast<std::size_t>(
+                    parse_uint_range(count_str, 1, 1000, "Expected max_connections_per_ip (1-1000)"));
+            } else if (directive == "read_timeout") {
+                std::string seconds_str;
+                if (!(fields >> seconds_str))
+                    throw std::runtime_error("Expected read_timeout in seconds (1-300)");
+                config.dos.read_timeout = std::chrono::seconds(
+                    parse_uint_range(seconds_str, 1, 300, "Expected read_timeout in seconds (1-300)"));
+            } else if (directive == "rate_limit") {
+                std::string req_str, win_str;
+                if (!(fields >> req_str >> win_str))
+                    throw std::runtime_error(
+                        "Expected rate_limit MAX_REQUESTS (1-100000) and WINDOW_SECONDS (1-3600)");
+                auto reqs = static_cast<unsigned>(parse_uint_range(
+                    req_str, 1, 100000,
+                    "Expected rate_limit MAX_REQUESTS (1-100000) and WINDOW_SECONDS (1-3600)"));
+                auto win = parse_uint_range(
+                    win_str, 1, 3600,
+                    "Expected rate_limit MAX_REQUESTS (1-100000) and WINDOW_SECONDS (1-3600)");
+                config.dos.rate_limit_enabled = true;
+                config.dos.rate_limit_requests = reqs;
+                config.dos.rate_limit_window = std::chrono::seconds(win);
             } else if (directive == "ip_whitelist") {
                 std::string file;
                 if (!(fields >> std::quoted(file)) || file.empty())
@@ -235,23 +295,28 @@ void load_config(Config& config, const fs::path& path) {
                     throw std::runtime_error("Expected a blacklist file path");
                 config.ip_blacklist = file == "-" ? fs::path{} : (base / file);
             } else if (directive == "ip_list_interval") {
-                long long seconds;
-                if (!(fields >> seconds) || seconds < 1 || seconds > 86400)
+                std::string seconds_str;
+                if (!(fields >> seconds_str))
                     throw std::runtime_error("Expected an IP list reload interval in seconds (1-86400)");
-                config.ip_list_interval = std::chrono::seconds(seconds);
+                config.ip_list_interval = std::chrono::seconds(parse_uint_range(
+                    seconds_str, 1, 86400, "Expected an IP list reload interval in seconds (1-86400)"));
             } else if (directive == "auto_blacklist") {
-                long long max_count = 0;
-                long long age_seconds = 0;
-                long long block_seconds = 0;
-                if (!(fields >> max_count >> age_seconds >> block_seconds) ||
-                    max_count < 1 || max_count > 100000 ||
-                    age_seconds < 1 || age_seconds > 86400 ||
-                    block_seconds < 1 || block_seconds > 604800)
+                std::string max_str, age_str, block_str;
+                if (!(fields >> max_str >> age_str >> block_str))
                     throw std::runtime_error(
                         "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
+                auto max_count = static_cast<unsigned>(parse_uint_range(
+                    max_str, 1, 100000,
+                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)"));
+                auto age_seconds = parse_uint_range(
+                    age_str, 1, 86400,
+                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
+                auto block_seconds = parse_uint_range(
+                    block_str, 1, 604800,
+                    "Expected auto_blacklist MAX_COUNT (1-100000), AGE_SECONDS (1-86400), and BLOCK_SECONDS (1-604800)");
                 config.auto_blacklist = {
                     true,
-                    static_cast<unsigned>(max_count),
+                    max_count,
                     std::chrono::seconds(age_seconds),
                     std::chrono::seconds(block_seconds)
                 };
@@ -268,20 +333,9 @@ void load_config(Config& config, const fs::path& path) {
                         ip_str = first;
                         port_str = second;
                     }
-                    if (port_str.empty())
-                        throw std::runtime_error("Expected [IP] PORT for ui_port");
-                    unsigned port = 0;
-                    for (char c : port_str) {
-                        if (c < '0' || c > '9')
-                            throw std::runtime_error("Expected a port between 1 and 65535");
-                        port = port * 10 + static_cast<unsigned>(c - '0');
-                        if (port > 65535)
-                            throw std::runtime_error("Expected a port between 1 and 65535");
-                    }
-                    if (port == 0)
-                        throw std::runtime_error("Expected a port between 1 and 65535");
-                    config.ui_endpoint = tcp::endpoint(
-                        net::ip::make_address(ip_str), static_cast<unsigned short>(port));
+                    auto port = static_cast<unsigned short>(
+                        parse_uint_range(port_str, 1, 65535, "Expected a port between 1 and 65535"));
+                    config.ui_endpoint = tcp::endpoint(net::ip::make_address(ip_str), port);
                 }
             } else {
                 throw std::runtime_error("Unknown directive " + directive);
@@ -483,10 +537,37 @@ std::string build_route_target(const ProxyUpstream& upstream, std::string_view r
     return target;
 }
 
+struct CgiRunner {
+    net::thread_pool pool;
+    std::mutex mutex;
+    unsigned active = 0;
+    unsigned limit;
+
+    explicit CgiRunner(unsigned threads)
+        : pool(std::max(1u, std::min(threads, 16u))),
+          limit(std::max(4u, std::min(threads * 2, 32u))) {}
+
+    std::shared_ptr<CgiRunner> try_acquire() {
+        std::lock_guard lock(mutex);
+        if (active >= limit) return {};
+        ++active;
+        return std::shared_ptr<CgiRunner>(this, [](CgiRunner* runner) {
+            std::lock_guard release_lock(runner->mutex);
+            if (runner->active > 0) --runner->active;
+        });
+    }
+
+    void stop_and_join() {
+        pool.stop();
+        pool.join();
+    }
+};
+
 template<class Stream>
 net::awaitable<Response> route(
     Stream& stream, beast::flat_buffer& buffer,
-    const Config& config, const Request& request, const ConnectionInfo& connection) {
+    const Config& config, CgiRunner& cgi_runner,
+    const Request& request, const ConnectionInfo& connection) {
     const auto error = [&](http::status status) { return error_response(status, request.version()); };
     const auto on_upgrade = [&](unsigned status) { log_response(request, connection, status); };
     auto host = host_name(request);
@@ -561,9 +642,20 @@ net::awaitable<Response> route(
         auto file = fs::canonical(cgi / script, ec);
         if (ec || !beneath(cgi, file) || !fs::is_regular_file(file, ec))
             co_return error(http::status::not_found);
-        co_return run_cgi({file, std::string(target.substr(0, query_start)), std::move(query),
-                           host, connection.server_port, connection.remote_address,
-                           !connection.tls_name.empty()}, request);
+        auto cgi_lease = cgi_runner.try_acquire();
+        if (!cgi_lease) co_return error(http::status::service_unavailable);
+        auto cgi_req = std::make_shared<CgiRequest>(CgiRequest{
+            file, std::string(target.substr(0, query_start)), std::move(query),
+            host, connection.server_port, connection.remote_address,
+            !connection.tls_name.empty()});
+        auto req_copy = std::make_shared<Request>(request);
+        co_return co_await net::co_spawn(
+            cgi_runner.pool.get_executor(),
+            [cgi_lease = std::move(cgi_lease), cgi_req = std::move(cgi_req),
+             req_copy = std::move(req_copy)]() -> net::awaitable<TextResponse> {
+                co_return run_cgi(*cgi_req, *req_copy);
+            },
+            net::use_awaitable);
     }
 
     if (request.method() != http::verb::get && request.method() != http::verb::head) {
@@ -606,13 +698,17 @@ net::awaitable<void> send(Stream& stream, http::response<Body>& response,
 
 template<class Stream>
 net::awaitable<void> serve_http(Stream& stream, const Config& config,
-                                IpFilter& ip_filter, const ConnectionInfo& info) {
+                                IpFilter& ip_filter, DosGuard& dos_guard,
+                                CgiRunner& cgi_runner, const ConnectionInfo& info,
+                                std::chrono::steady_clock::time_point read_deadline) {
     auto& transport = beast::get_lowest_layer(stream);
-    beast::flat_buffer buffer;
+    constexpr std::size_t max_header = 16 * 1024;
+    constexpr std::size_t max_body = 1024 * 1024;
+    beast::flat_buffer buffer{max_header + max_body + 64 * 1024};
     http::request_parser<http::string_body> parser;
-    parser.header_limit(16 * 1024);
-    parser.body_limit(1024 * 1024);
-    transport.expires_after(15s);
+    parser.header_limit(max_header);
+    parser.body_limit(max_body);
+    transport.expires_at(read_deadline);
     beast::error_code ec;
     auto token = net::redirect_error(net::use_awaitable, ec);
     co_await http::async_read_header(stream, buffer, parser, token);
@@ -623,6 +719,15 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         co_await send(stream, response, parser.get(), info);
         co_return;
     }
+    if (!ec && dos_guard.rate_limit_enabled() && !ip_filter.is_whitelisted(info.remote_ip)) {
+        long long retry_after = 0;
+        if (!dos_guard.allow_request(info.remote_ip, retry_after)) {
+            auto response = error_response(http::status::too_many_requests, version == 10 ? 10 : 11);
+            response.set(http::field::retry_after, std::to_string(retry_after));
+            co_await send(stream, response, parser.get(), info);
+            co_return;
+        }
+    }
     if (!ec && parser.get().count(http::field::expect)) {
         if (version != 11 || !beast::iequals(parser.get()[http::field::expect], "100-continue")) {
             auto response = error_response(http::status::expectation_failed, version);
@@ -630,7 +735,7 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
             co_return;
         }
         http::response<http::empty_body> interim{http::status::continue_, version};
-        co_await http::async_write(stream, interim, net::use_awaitable);
+        co_await http::async_write(stream, interim, token);
     }
     if (!ec && !parser.is_done())
         co_await http::async_read(stream, buffer, parser, token);
@@ -642,6 +747,8 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
                 ec == http::error::body_limit ? http::status::payload_too_large :
                 ec == http::error::header_limit ? http::status::request_header_fields_too_large :
                 http::status::bad_request;
+            if (status == http::status::bad_request)
+                ip_filter.record_offense(info.remote_ip);
             auto response = error_response(status, version == 10 ? 10 : 11);
             co_await send(stream, response, parser.get(), info);
         }
@@ -649,7 +756,7 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     }
 
     transport.expires_never();
-    auto response = co_await route(stream, buffer, config, parser.get(), info);
+    auto response = co_await route(stream, buffer, config, cgi_runner, parser.get(), info);
     if (auto* file = std::get_if<FileResponse>(&response))
         co_await send(stream, *file, parser.get(), info);
     else if (auto* text = std::get_if<TextResponse>(&response)) {
@@ -666,23 +773,30 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
 }
 
 net::awaitable<void> serve(tcp::socket socket, const Config& config,
-                           IpFilter& ip_filter, bool tls) {
-    auto remote_ip = socket.remote_endpoint().address();
-    ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
+                           IpFilter& ip_filter, DosGuard& dos_guard,
+                           CgiRunner& cgi_runner, bool tls) {
+    beast::error_code ep_ec;
+    auto local_ep = socket.local_endpoint(ep_ec);
+    if (ep_ec) co_return;
+    auto remote_ep = socket.remote_endpoint(ep_ec);
+    if (ep_ec) co_return;
+    auto remote_ip = remote_ep.address();
+    ConnectionInfo info{"", std::to_string(local_ep.port()),
                         remote_ip.to_string(), remote_ip};
+    auto read_deadline = std::chrono::steady_clock::now() + config.dos.read_timeout;
     if (tls) {
         TlsStream stream(std::move(socket), *config.default_tls);
-        beast::get_lowest_layer(stream).expires_after(15s);
+        beast::get_lowest_layer(stream).expires_at(read_deadline);
         co_await stream.async_handshake(ssl::stream_base::server, net::use_awaitable);
         const auto* name = SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name);
         info.tls_name = name ? lower(name) : config.default_tls_name;
-        co_await serve_http(stream, config, ip_filter, info);
+        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, info, read_deadline);
         beast::get_lowest_layer(stream).expires_after(2s);
         beast::error_code ignored;
         co_await stream.async_shutdown(net::redirect_error(net::use_awaitable, ignored));
     } else {
         beast::tcp_stream stream(std::move(socket));
-        co_await serve_http(stream, config, ip_filter, info);
+        co_await serve_http(stream, config, ip_filter, dos_guard, cgi_runner, info, read_deadline);
         beast::error_code ignored;
         stream.socket().shutdown(tcp::socket::shutdown_send, ignored);
     }
@@ -690,15 +804,22 @@ net::awaitable<void> serve(tcp::socket socket, const Config& config,
 
 net::awaitable<void> serve_ui(tcp::socket socket, const Config& config,
                               const IpFilter& ip_filter) {
-    auto remote_ip = socket.remote_endpoint().address();
-    ConnectionInfo info{"", std::to_string(socket.local_endpoint().port()),
+    beast::error_code ep_ec;
+    auto local_ep = socket.local_endpoint(ep_ec);
+    if (ep_ec) co_return;
+    auto remote_ep = socket.remote_endpoint(ep_ec);
+    if (ep_ec) co_return;
+    auto remote_ip = remote_ep.address();
+    ConnectionInfo info{"", std::to_string(local_ep.port()),
                         remote_ip.to_string(), remote_ip};
     beast::tcp_stream stream(std::move(socket));
-    beast::flat_buffer buffer;
+    constexpr std::size_t max_header = 16 * 1024;
+    constexpr std::size_t max_body = 64 * 1024;
+    beast::flat_buffer buffer{max_header + max_body + 16 * 1024};
     http::request_parser<http::string_body> parser;
-    parser.header_limit(16 * 1024);
-    parser.body_limit(64 * 1024);
-    stream.expires_after(15s);
+    parser.header_limit(max_header);
+    parser.body_limit(max_body);
+    stream.expires_after(config.dos.read_timeout);
     beast::error_code ec;
     co_await http::async_read(stream, buffer, parser, net::redirect_error(net::use_awaitable, ec));
     if (ec) {
@@ -724,18 +845,16 @@ class Server {
 
     const Config& config_;
     IpFilter ip_filter_;
+    DosGuard dos_guard_;
+    CgiRunner cgi_runner_;
+    std::counting_semaphore<8> ui_slots_{8};
+    net::io_context work_context_;
     net::io_context accept_context_;
     net::signal_set signals_{accept_context_, SIGINT, SIGTERM};
     net::steady_timer ip_list_timer_{accept_context_};
     net::steady_timer auto_blacklist_timer_{accept_context_};
-    std::counting_semaphore<32> slots_{32};
-    net::thread_pool workers_{8};
+    net::steady_timer dos_prune_timer_{accept_context_};
     std::vector<std::unique_ptr<tcp::acceptor>> listeners_;
-
-    struct Incoming {
-        net::io_context context;
-        tcp::socket socket{context};
-    };
 
     void schedule_ip_reload() {
         if (!ip_filter_.enabled()) return;
@@ -760,38 +879,70 @@ class Server {
         });
     }
 
+    void schedule_dos_prune() {
+        if (!dos_guard_.rate_limit_enabled()) return;
+        auto interval = std::clamp(config_.dos.rate_limit_window, 1s, 60s);
+        dos_prune_timer_.expires_after(interval);
+        dos_prune_timer_.async_wait([this](beast::error_code ec) {
+            if (ec) return;
+            dos_guard_.prune();
+            schedule_dos_prune();
+        });
+    }
+
     void accept(tcp::acceptor& listener, ListenerKind kind) {
-        auto incoming = std::make_shared<Incoming>();
-        listener.async_accept(incoming->socket, [this, &listener, kind, incoming](beast::error_code ec) {
-            if (!ec && slots_.try_acquire()) {
-                net::post(workers_, [this, kind, incoming] {
+        auto strand = net::make_strand(work_context_);
+        auto socket = std::make_shared<tcp::socket>(strand);
+        listener.async_accept(*socket, [this, &listener, kind, strand, socket](beast::error_code ec) {
+            if (!ec) {
+                auto log_error = [](std::exception_ptr error) {
+                    if (!error) return;
                     try {
-                        auto on_done = [](std::exception_ptr error) {
-                            if (!error) return;
-                            try {
-                                std::rethrow_exception(error);
-                            } catch (const boost::system::system_error&) {
-                                // Peer disconnects, TLS errors and timeouts end this session.
-                            } catch (const std::exception& failure) {
-                                std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
-                            }
-                        };
-                        if (kind == ListenerKind::ui) {
-                            net::co_spawn(incoming->context,
-                                serve_ui(std::move(incoming->socket), config_, ip_filter_), on_done);
-                        } else {
-                            net::co_spawn(incoming->context,
-                                serve(std::move(incoming->socket), config_, ip_filter_,
-                                      kind == ListenerKind::https),
-                                on_done);
-                        }
-                        incoming->context.run();
+                        std::rethrow_exception(error);
+                    } catch (const boost::system::system_error&) {
+                        // Peer disconnects, TLS errors and timeouts end this session.
                     } catch (const std::exception& failure) {
-                        std::osyncstream(std::cerr) << "Worker: " << failure.what() << '\n';
+                        std::osyncstream(std::cerr) << "Session: " << failure.what() << '\n';
                     }
-                    slots_.release();
-                });
-            } else if (ec) {
+                };
+                if (kind == ListenerKind::ui) {
+                    if (ui_slots_.try_acquire()) {
+                        auto ui_lease = std::shared_ptr<void>(
+                            nullptr, [this](void*) { ui_slots_.release(); });
+                        net::co_spawn(
+                            strand,
+                            serve_ui(std::move(*socket), config_, ip_filter_),
+                            [log_error, ui_lease = std::move(ui_lease)](std::exception_ptr error) {
+                                log_error(error);
+                            });
+                    } else {
+                        beast::error_code ignored;
+                        socket->close(ignored);
+                    }
+                } else {
+                    beast::error_code ep_ec;
+                    auto remote_ep = socket->remote_endpoint(ep_ec);
+                    if (!ep_ec) {
+                        auto lease = std::make_shared<ConnectionLease>(
+                            dos_guard_.try_acquire_connection(remote_ep.address()));
+                        if (*lease) {
+                            net::co_spawn(
+                                strand,
+                                serve(std::move(*socket), config_, ip_filter_, dos_guard_,
+                                      cgi_runner_, kind == ListenerKind::https),
+                                [log_error, lease = std::move(lease)](std::exception_ptr error) {
+                                    log_error(error);
+                                });
+                        } else {
+                            beast::error_code ignored;
+                            socket->close(ignored);
+                        }
+                    } else {
+                        beast::error_code ignored;
+                        socket->close(ignored);
+                    }
+                }
+            } else {
                 if (ec == net::error::operation_aborted) return;
                 std::osyncstream(std::cerr) << "Accept: " << ec.message() << '\n';
                 auto timer = std::make_shared<net::steady_timer>(accept_context_, 1s);
@@ -805,9 +956,13 @@ class Server {
     }
 
 public:
-    explicit Server(const Config& config) : config_(config) {
+    explicit Server(const Config& config)
+        : config_(config),
+          cgi_runner_(config.dos.threads),
+          work_context_(static_cast<int>(config.dos.threads)) {
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
         ip_filter_.configure_auto_blacklist(config_.auto_blacklist);
+        dos_guard_.configure(config_.dos);
         for (const auto& [endpoint, tls] : config.listeners) {
             auto listener = std::make_unique<tcp::acceptor>(accept_context_);
             listener->open(endpoint.protocol());
@@ -831,18 +986,46 @@ public:
         }
         schedule_ip_reload();
         schedule_auto_blacklist_prune();
+        schedule_dos_prune();
     }
 
     void run() {
+        auto work_guard = net::make_work_guard(work_context_);
+        std::vector<std::thread> workers;
+        workers.reserve(config_.dos.threads);
+        struct ShutdownGuard {
+            Server& self;
+            decltype(work_guard)& guard;
+            std::vector<std::thread>& threads;
+            ~ShutdownGuard() {
+                self.ip_list_timer_.cancel();
+                self.auto_blacklist_timer_.cancel();
+                self.dos_prune_timer_.cancel();
+                for (auto& listener : self.listeners_) listener->close();
+                guard.reset();
+                self.work_context_.stop();
+                for (auto& worker : threads)
+                    if (worker.joinable()) worker.join();
+                self.cgi_runner_.stop_and_join();
+            }
+        } shutdown{*this, work_guard, workers};
+
+        for (unsigned i = 0; i < config_.dos.threads; ++i) {
+            workers.emplace_back([this] {
+                for (;;) {
+                    try {
+                        work_context_.run();
+                        break;
+                    } catch (const std::exception& failure) {
+                        std::osyncstream(std::cerr) << "Worker: " << failure.what() << '\n';
+                    }
+                }
+            });
+        }
         signals_.async_wait([this](beast::error_code ec, int) {
             if (!ec) accept_context_.stop();
         });
         accept_context_.run();
-        ip_list_timer_.cancel();
-        auto_blacklist_timer_.cancel();
-        for (auto& listener : listeners_) listener->close();
-        workers_.stop();
-        workers_.join();
     }
 };
 

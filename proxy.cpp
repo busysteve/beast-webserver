@@ -309,7 +309,7 @@ net::awaitable<ProxyResult> exchange(
     co_await http::async_write(upstream_stream, upstream_request, token);
     if (ec) co_return ProxyResult{};
 
-    beast::flat_buffer upstream_buffer;
+    beast::flat_buffer upstream_buffer{max_response_header + max_response_body + 64 * 1024};
     for (int interim = 0; interim < 8; ++interim) {
         http::response_parser<http::string_body> parser;
         parser.header_limit(max_response_header);
@@ -526,6 +526,7 @@ ProxyUpstream parse_proxy_upstream(
     auto* context = upstream.tls_context->native_handle();
     if (!SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION))
         throw std::runtime_error("Could not set minimum upstream TLS version");
+    SSL_CTX_set_options(context, SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_OFF);
     if (!ca_file.empty())
         upstream.tls_context->load_verify_file(ca_file.string());

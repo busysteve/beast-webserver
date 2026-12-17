@@ -114,6 +114,6 @@ Static files support GET and HEAD. A directory request serves its `index.html` w
 
 The server passes the request body on standard input and sets CGI variables including `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_LENGTH`, `CONTENT_TYPE`, and `SERVER_NAME`. Programs should write CGI headers, a blank line, and their body to standard output. `Status`, `Location`, and repeated response headers such as `Set-Cookie` are supported. The CGI URL addresses a single executable name.
 
-The server closes the connection after one request. It uses eight workers and admits up to 32 connections at a time. Request bodies are capped at 1 MiB, CGI output at 8 MiB, and CGI execution at 10 seconds.
+The server closes the connection after one request. Worker threads (`threads`, default `8`), global concurrent connections (`max_connections`, default `128`), per-IP concurrent connections (`max_connections_per_ip`, default `16`), Slowloris/read timeout (`read_timeout`, default `10`s), and optional per-IP request rate limiting (`rate_limit MAX_REQUESTS WINDOW_SECONDS`, returning `429 Too Many Requests`) are all configurable. Request bodies are capped at 1 MiB, CGI output at 8 MiB, and CGI execution at 10 seconds (on a bounded CGI worker pool so slow scripts cannot starve I/O threads).
 
 Each completed HTTP response logs a line to standard error with a UTC timestamp, client IP, protocol, host, method, path, and status. Paths are logged without query strings.

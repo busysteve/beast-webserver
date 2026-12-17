@@ -76,6 +76,7 @@ public:
 
     bool enabled() const;
     bool auto_blacklist_enabled() const;
+    bool is_whitelisted(const boost::asio::ip::address& address) const;
     bool is_allowed(const boost::asio::ip::address& address);
     void record_offense(const boost::asio::ip::address& address);
     void prune_auto_blacklist();
@@ -85,6 +86,7 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t max_auto_blacklist_entries = 65536;
 
     std::filesystem::path whitelist_path_;
     std::filesystem::path blacklist_path_;
