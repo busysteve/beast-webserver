@@ -13,6 +13,13 @@
 #include <utility>
 #include <vector>
 
+enum class IpDecision {
+    allow,
+    blacklisted,
+    auto_blacklisted,
+    not_whitelisted
+};
+
 struct AutoBlacklistConfig {
     bool enabled = false;
     unsigned max_count = 0;
@@ -79,6 +86,7 @@ public:
     bool enabled() const;
     bool auto_blacklist_enabled() const;
     bool is_whitelisted(const boost::asio::ip::address& address) const;
+    IpDecision check(const boost::asio::ip::address& address);
     bool is_allowed(const boost::asio::ip::address& address);
     void record_offense(const boost::asio::ip::address& address);
     void prune_auto_blacklist();

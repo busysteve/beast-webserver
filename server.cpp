@@ -65,6 +65,8 @@ struct Config {
     fs::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
+    bool block_close = false;
+    unsigned block_status = 403;
     DosConfig dos;
     std::optional<tcp::endpoint> ui_endpoint;
     bool ui_log = true;
@@ -324,6 +326,19 @@ void load_config(Config& config, const fs::path& path) {
                     std::chrono::seconds(block_seconds),
                     permanent_after
                 };
+            } else if (directive == "block_response") {
+                std::string value;
+                if (!(fields >> value))
+                    throw std::runtime_error(
+                        "Expected block_response close or HTTP status code (400-599)");
+                if (lower(value) == "close") {
+                    config.block_close = true;
+                } else {
+                    config.block_status = static_cast<unsigned>(parse_uint_range(
+                        value, 400, 599,
+                        "Expected block_response close or HTTP status code (400-599)"));
+                    config.block_close = false;
+                }
             } else if (directive == "ui_port") {
                 std::string first, second;
                 if (!(fields >> first))
@@ -455,13 +470,22 @@ std::string_view mime_type(const fs::path& path) {
     return type == types.end() ? "application/octet-stream" : type->second;
 }
 
-TextResponse error_response(http::status status, unsigned version) {
-    TextResponse response{status, version};
-    //response.set(http::field::content_type, "text/plain; charset=utf-8");
+TextResponse error_response_code(unsigned status_code, unsigned version) {
+    TextResponse response;
+    response.version(version);
+    response.result(status_code);
     response.set(http::field::content_type, "text/plain");
     response.body() = std::string(response.reason()) + "\n";
     response.prepare_payload();
     return response;
+}
+
+TextResponse error_response(http::status status, unsigned version) {
+    return error_response_code(static_cast<unsigned>(status), version);
+}
+
+bool is_blacklist_decision(IpDecision decision) {
+    return decision == IpDecision::blacklisted || decision == IpDecision::auto_blacklisted;
 }
 
 struct ConnectionInfo {
@@ -480,6 +504,16 @@ std::string log_field(std::string_view value) {
             c = '?';
     if (value.size() > max_length) field += "...";
     return field;
+}
+
+void log_closed(const std::string& remote_address, bool tls) {
+    const auto now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    std::osyncstream(std::cerr) << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ")
+        << " client=" << remote_address
+        << " protocol=" << (tls ? "https" : "http")
+        << " host=\"-\" method=\"-\" path=\"-\" status=close\n";
 }
 
 void log_response(const Request& request, const ConnectionInfo& info, unsigned status) {
@@ -737,10 +771,19 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     co_await http::async_read_header(stream, buffer, parser, token);
 
     auto version = parser.get().version();
-    if (!ec && !ip_filter.is_allowed(info.remote_ip)) {
-        auto response = error_response(http::status::forbidden, version == 10 ? 10 : 11);
-        co_await send(stream, response, parser.get(), info, &metrics);
-        co_return;
+    if (!ec) {
+        auto decision = ip_filter.check(info.remote_ip);
+        if (decision != IpDecision::allow) {
+            if (is_blacklist_decision(decision) && config.block_close) {
+                metrics.record_hit(403);
+                log_closed(info.remote_address, !info.tls_name.empty());
+                co_return;
+            }
+            unsigned code = is_blacklist_decision(decision) ? config.block_status : 403u;
+            auto response = error_response_code(code, version == 10 ? 10 : 11);
+            co_await send(stream, response, parser.get(), info, &metrics);
+            co_return;
+        }
     }
     if (!ec && dos_guard.rate_limit_enabled() && !ip_filter.is_whitelisted(info.remote_ip)) {
         long long retry_after = 0;
@@ -766,13 +809,20 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     if (ec) {
         if (ec.category() == make_error_code(http::error::bad_method).category() &&
             ec != http::error::end_of_stream && ec != http::error::partial_message) {
-            auto status = !ip_filter.is_allowed(info.remote_ip) ? http::status::forbidden :
-                ec == http::error::body_limit ? http::status::payload_too_large :
-                ec == http::error::header_limit ? http::status::request_header_fields_too_large :
-                http::status::bad_request;
-            if (status == http::status::bad_request)
+            auto decision = ip_filter.check(info.remote_ip);
+            if (is_blacklist_decision(decision) && config.block_close) {
+                metrics.record_hit(403);
+                log_closed(info.remote_address, !info.tls_name.empty());
+                co_return;
+            }
+            unsigned code = decision != IpDecision::allow
+                ? (is_blacklist_decision(decision) ? config.block_status : 403u)
+                : (ec == http::error::body_limit ? 413u
+                   : ec == http::error::header_limit ? 431u
+                   : 400u);
+            if (decision == IpDecision::allow && code == 400u)
                 ip_filter.record_offense(info.remote_ip);
-            auto response = error_response(status, version == 10 ? 10 : 11);
+            auto response = error_response_code(code, version == 10 ? 10 : 11);
             co_await send(stream, response, parser.get(), info, &metrics);
         }
         co_return;
@@ -945,19 +995,27 @@ class Server {
                     beast::error_code ep_ec;
                     auto remote_ep = socket->remote_endpoint(ep_ec);
                     if (!ep_ec) {
-                        auto lease = std::make_shared<ConnectionLease>(
-                            dos_guard_.try_acquire_connection(remote_ep.address()));
-                        if (*lease) {
-                            net::co_spawn(
-                                strand,
-                                serve(std::move(*socket), config_, ip_filter_, dos_guard_,
-                                      cgi_runner_, metrics_, kind == ListenerKind::https),
-                                [log_error, lease = std::move(lease)](std::exception_ptr error) {
-                                    log_error(error);
-                                });
-                        } else {
+                        if (config_.block_close &&
+                            is_blacklist_decision(ip_filter_.check(remote_ep.address()))) {
                             beast::error_code ignored;
                             socket->close(ignored);
+                            metrics_.record_hit(403);
+                            log_closed(remote_ep.address().to_string(), kind == ListenerKind::https);
+                        } else {
+                            auto lease = std::make_shared<ConnectionLease>(
+                                dos_guard_.try_acquire_connection(remote_ep.address()));
+                            if (*lease) {
+                                net::co_spawn(
+                                    strand,
+                                    serve(std::move(*socket), config_, ip_filter_, dos_guard_,
+                                          cgi_runner_, metrics_, kind == ListenerKind::https),
+                                    [log_error, lease = std::move(lease)](std::exception_ptr error) {
+                                        log_error(error);
+                                    });
+                            } else {
+                                beast::error_code ignored;
+                                socket->close(ignored);
+                            }
                         }
                     } else {
                         beast::error_code ignored;

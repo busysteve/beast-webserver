@@ -325,31 +325,39 @@ bool IpFilter::is_whitelisted(const net::ip::address& address) const {
     return whitelist_.contains(normalized);
 }
 
-bool IpFilter::is_allowed(const net::ip::address& address) {
-    if (!whitelist_enabled_ && !blacklist_enabled_ && !auto_config_.enabled) return true;
+IpDecision IpFilter::check(const net::ip::address& address) {
+    if (!whitelist_enabled_ && !blacklist_enabled_ && !auto_config_.enabled)
+        return IpDecision::allow;
     auto normalized = normalize_address(address);
     if (whitelist_enabled_ || blacklist_enabled_) {
         std::shared_lock lock(mutex_);
-        if (blacklist_enabled_ && blacklist_.contains(normalized)) return false;
-        if (whitelist_enabled_) return whitelist_.contains(normalized);
+        if (blacklist_enabled_ && blacklist_.contains(normalized))
+            return IpDecision::blacklisted;
+        if (whitelist_enabled_)
+            return whitelist_.contains(normalized) ? IpDecision::allow : IpDecision::not_whitelisted;
     }
-    if (!auto_config_.enabled) return true;
+    if (!auto_config_.enabled) return IpDecision::allow;
 
     auto now = Clock::now();
     std::lock_guard lock(auto_mutex_);
     auto it = auto_blacklist_.find(normalized);
-    if (it == auto_blacklist_.end()) return true;
+    if (it == auto_blacklist_.end()) return IpDecision::allow;
 
     const auto& [count, last_time] = it->second;
     if (count >= auto_config_.max_count) {
-        if (now - last_time < auto_config_.block_duration) return false;
+        if (now - last_time < auto_config_.block_duration)
+            return IpDecision::auto_blacklisted;
         auto_blacklist_.erase(it);
-        return true;
+        return IpDecision::allow;
     }
     if (now - last_time >= auto_config_.age) {
         auto_blacklist_.erase(it);
     }
-    return true;
+    return IpDecision::allow;
+}
+
+bool IpFilter::is_allowed(const net::ip::address& address) {
+    return check(address) == IpDecision::allow;
 }
 
 void IpFilter::record_offense(const net::ip::address& address) {
