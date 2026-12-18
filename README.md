@@ -37,6 +37,121 @@ curl -H 'Host: alpha.test' --data 'hello CGI' \
   'http://127.0.0.1:8080/cgi-bin/echo.sh?name=example'
 ```
 
+## Linux setup guide (systemd)
+
+### 1. Install dependencies
+
+- **Debian / Ubuntu / Raspberry Pi OS:**
+  ```sh
+  sudo apt update
+  sudo apt install -y build-essential cmake libboost-dev libssl-dev
+  ```
+- **Fedora / RHEL:**
+  ```sh
+  sudo dnf install -y gcc-c++ cmake boost-devel openssl-devel
+  ```
+- **Arch Linux:**
+  ```sh
+  sudo pacman -S --needed base-devel cmake boost openssl
+  ```
+
+*(Requires a C++20 compiler, CMake 3.20+, OpenSSL dev headers, Boost with `boost/asio/cancel_after.hpp` [1.86+], and glibc 2.34+.)*
+
+### 2. Build and install
+
+From the cloned repository directory:
+
+```sh
+sudo ./install.sh --systemd
+```
+
+This builds `beast-webserver` and installs:
+- `/usr/local/bin/beast-webserver`
+- `/usr/local/bin/beast-webserver-ctl`
+- `/etc/beast-webserver/server.conf` (and `server.conf.example`; existing `server.conf` files are preserved)
+- `/etc/systemd/system/beast-webserver.service`
+
+### 3. Set up directories, permissions, and config
+
+Create directories for your sites, IP lists, and rolling logs, owned by the service user (e.g. `www-data`):
+
+```sh
+sudo mkdir -p /var/www/example.com /var/log/beast-webserver /etc/beast-webserver/tls
+sudo touch /etc/beast-webserver/whitelist.txt /etc/beast-webserver/blacklist.txt
+sudo chown -R www-data:www-data /var/www/example.com /var/log/beast-webserver /etc/beast-webserver/blacklist.txt
+```
+
+> **Permissions note:** Avoid pointing `www-data` at files inside a `0700` home directory (such as `/home/<user>/...`), which will fail at startup with `cannot make canonical path: Permission denied`. Keep site files under `/var/www/`, grant traverse ACLs (`setfacl`), or run the service as your user instead.
+
+Edit `/etc/beast-webserver/server.conf` (relative paths resolve relative to `/etc/beast-webserver/`):
+
+```text
+http 0.0.0.0 80
+https 0.0.0.0 443
+
+site example.com /var/www/example.com - tls/fullchain.pem tls/privkey.pem
+
+threads 8
+max_connections 128
+max_connections_per_ip 16
+read_timeout 10
+rate_limit 60 10
+
+ip_whitelist whitelist.txt
+ip_blacklist blacklist.txt
+ip_list_interval 30
+auto_blacklist 10 300 600 3
+block_response close
+
+ui_port 127.0.0.1 9090
+ui_log off
+logfile /var/log/beast-webserver/server.log 10M 5
+```
+
+Ensure TLS private keys are readable only by the service user (`chmod 600` and owned by `www-data` or root-owned group-readable `640`).
+
+### 4. Run as an unprivileged user and enable on boot
+
+The installed systemd unit already grants `AmbientCapabilities=CAP_NET_BIND_SERVICE` so an unprivileged account can bind ports `80` and `443`. Set the service user via a drop-in override:
+
+```sh
+sudo systemctl edit beast-webserver
+```
+
+Add:
+
+```ini
+[Service]
+User=www-data
+Group=www-data
+```
+
+Reload systemd, enable autostart on boot, and start the service:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now beast-webserver
+```
+
+### 5. Verify and troubleshoot
+
+```sh
+# Service status
+sudo systemctl status beast-webserver
+
+# Startup errors and systemd logs
+sudo journalctl -u beast-webserver -n 30 --no-pager
+
+# Follow rolling log file (if logfile is configured)
+tail -f /var/log/beast-webserver/server.log
+
+# Apply config changes
+sudo systemctl restart beast-webserver
+```
+
+- **Firewall:** Open ports `80`/`443` if using `ufw` or `firewalld` (keep `ui_port` bound to `127.0.0.1` or accessible only over SSH tunnel / LAN).
+- **Raspberry Pi / Wi-Fi:** If binding to a specific LAN IP instead of `0.0.0.0`, enable **Wait for Network at Boot** in `sudo raspi-config` so the interface has an IP before `beast-webserver` starts.
+
 ## Configure sites and TLS
 
 Each `http IP PORT` or `https IP PORT` line adds a listener. Each
