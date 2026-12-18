@@ -108,7 +108,7 @@ TextResponse blocked_ascii_response(unsigned status_code, unsigned version) {
     response.set(http::field::content_type, "text/html; charset=utf-8");
     const std::string heading = std::to_string(status_code) + " " + std::string(response.reason());
     constexpr std::string_view art = R"(
-	                /´¯/)
+	               /´¯/)
                     ,/¯../
                    /..../
              /´¯/'...'/´¯¯`·¸
