@@ -67,6 +67,7 @@ struct Config {
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
     bool block_close = false;
+    bool block_ascii = false;
     unsigned block_status = 403;
     DosConfig dos;
     LogConfig log;
@@ -361,16 +362,27 @@ void load_config(Config& config, const fs::path& path) {
                 };
             } else if (directive == "block_response") {
                 std::string value;
-                if (!(fields >> value))
-                    throw std::runtime_error(
-                        "Expected block_response close or HTTP status code (400-599)");
-                if (lower(value) == "close") {
+                constexpr const char* msg =
+                    "Expected block_response close, finger [400-599], or HTTP status code (400-599)";
+                if (!(fields >> value)) throw std::runtime_error(msg);
+                auto mode = lower(value);
+                if (mode == "close") {
                     config.block_close = true;
-                } else {
-                    config.block_status = static_cast<unsigned>(parse_uint_range(
-                        value, 400, 599,
-                        "Expected block_response close or HTTP status code (400-599)"));
+                    config.block_ascii = false;
+                } else if (mode == "finger" || mode == "ascii") {
                     config.block_close = false;
+                    config.block_ascii = true;
+                    config.block_status = 403;
+                    std::string code_str;
+                    if (fields >> code_str) {
+                        config.block_status = static_cast<unsigned>(
+                            parse_uint_range(code_str, 400, 599, msg));
+                    }
+                } else {
+                    config.block_status = static_cast<unsigned>(
+                        parse_uint_range(value, 400, 599, msg));
+                    config.block_close = false;
+                    config.block_ascii = false;
                 }
             } else if (directive == "ui_port") {
                 std::string first, second;
@@ -527,6 +539,49 @@ TextResponse error_response_code(unsigned status_code, unsigned version) {
     response.result(status_code);
     response.set(http::field::content_type, "text/plain");
     response.body() = std::string(response.reason()) + "\n";
+    response.prepare_payload();
+    return response;
+}
+
+TextResponse blocked_ascii_response(unsigned status_code, unsigned version) {
+    TextResponse response;
+    response.version(version);
+    response.result(status_code);
+    response.set(http::field::content_type, "text/html; charset=utf-8");
+    const std::string heading = std::to_string(status_code) + " " + std::string(response.reason());
+    constexpr std::string_view art = R"(                   ___
+                  /   \
+                  |   |
+                  |   |
+               ___|   |___
+             /`   |   |   `\
+            |  ___|   |___  |
+            | /   |   |   \ |
+         ___| |   |   |   | |
+        /   | |   |   |   | |
+       |    | `---'---'---' |
+       |     \             /
+        \                 /
+         \               /
+          \             /
+           |           |)";
+    std::ostringstream out;
+    out << "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+        << "<meta charset=\"utf-8\">\n"
+        << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        << "<title>" << heading << "</title>\n"
+        << "<style>\n"
+        << ":root{color-scheme:light dark}\n"
+        << "body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        << "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
+        << "background:#111418;color:#e8edf2}\n"
+        << "@media(prefers-color-scheme:light){body{background:#f6f7f9;color:#181c20}}\n"
+        << "main{text-align:center;padding:24px}\n"
+        << "pre{display:inline-block;text-align:left;font-size:16px;line-height:1.15;margin:0 0 16px}\n"
+        << "h1{margin:0;font-size:1.15rem;font-weight:700}\n"
+        << "</style>\n</head>\n<body>\n<main>\n<pre>\n"
+        << art << "\n</pre>\n<h1>" << heading << "</h1>\n</main>\n</body>\n</html>\n";
+    response.body() = out.str();
     response.prepare_payload();
     return response;
 }
@@ -829,13 +884,17 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     if (!ec) {
         auto decision = ip_filter.check(info.remote_ip);
         if (decision != IpDecision::allow) {
-            if (is_blacklist_decision(decision) && config.block_close) {
+            bool blacklisted = is_blacklist_decision(decision);
+            if (blacklisted && config.block_close) {
                 metrics.record_hit(403);
                 log_closed(info.remote_address, !info.tls_name.empty());
                 co_return;
             }
-            unsigned code = is_blacklist_decision(decision) ? config.block_status : 403u;
-            auto response = error_response_code(code, version == 10 ? 10 : 11);
+            unsigned code = blacklisted ? config.block_status : 403u;
+            unsigned http_ver = version == 10 ? 10 : 11;
+            auto response = (blacklisted && config.block_ascii)
+                ? blocked_ascii_response(code, http_ver)
+                : error_response_code(code, http_ver);
             co_await send(stream, response, parser.get(), info, &metrics);
             co_return;
         }
@@ -865,19 +924,23 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         if (ec.category() == make_error_code(http::error::bad_method).category() &&
             ec != http::error::end_of_stream && ec != http::error::partial_message) {
             auto decision = ip_filter.check(info.remote_ip);
-            if (is_blacklist_decision(decision) && config.block_close) {
+            bool blacklisted = is_blacklist_decision(decision);
+            if (blacklisted && config.block_close) {
                 metrics.record_hit(403);
                 log_closed(info.remote_address, !info.tls_name.empty());
                 co_return;
             }
             unsigned code = decision != IpDecision::allow
-                ? (is_blacklist_decision(decision) ? config.block_status : 403u)
+                ? (blacklisted ? config.block_status : 403u)
                 : (ec == http::error::body_limit ? 413u
                    : ec == http::error::header_limit ? 431u
                    : 400u);
             if (decision == IpDecision::allow && code == 400u)
                 ip_filter.record_offense(info.remote_ip);
-            auto response = error_response_code(code, version == 10 ? 10 : 11);
+            unsigned http_ver = version == 10 ? 10 : 11;
+            auto response = (blacklisted && config.block_ascii)
+                ? blocked_ascii_response(code, http_ver)
+                : error_response_code(code, http_ver);
             co_await send(stream, response, parser.get(), info, &metrics);
         }
         co_return;

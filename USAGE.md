@@ -339,7 +339,7 @@ auto_blacklist 10 300 600 3
 | `BLOCK_SECONDS` | Duration in seconds to block the client with `403 Forbidden` once `MAX_COUNT` is reached (`1`–`604800`). |
 | `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After an IP is auto-blocked `PERM_COUNT` times, it is immediately added to the in-memory blacklist and permanently appended to the `ip_blacklist` file with a UTC timestamp comment. |
 
-#### `block_response close | HTTP_STATUS_CODE`
+#### `block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
 
 Configures how `beast-webserver` responds to clients blocked by `ip_blacklist` or `auto_blacklist` (default: `403`).
 
@@ -350,12 +350,17 @@ block_response 403
 # Respond with another HTTP error code (400-599)
 block_response 404
 
+# Respond with an ASCII-art middle finger HTML page (default 403, or optional 400-599)
+block_response finger
+block_response finger 418
+
 # Immediately close the TCP socket upon accept (no TLS handshake or HTTP response)
 block_response close
 ```
 
 - `close`: Drops the TCP connection immediately in the accept handler before TLS handshakes, HTTP parsing, or connection-slot allocation, logs `status=close`, and increments the bad-hit counter.
-- `400`–`599`: Responds with the configured HTTP status code after reading request headers.
+- `400`–`599`: Responds with the configured plain-text HTTP status code after reading request headers.
+- `finger [400-599]` (alias `ascii`): Responds with a self-contained `text/html; charset=utf-8` ASCII-art middle finger page using the optional HTTP status code (defaults to `403`).
 - Clients rejected solely by `ip_whitelist` (not in `ip_blacklist` or `auto_blacklist`) continue to receive `403 Forbidden`.
 
 #### `ui_port [IP] PORT`
