@@ -549,22 +549,18 @@ TextResponse blocked_ascii_response(unsigned status_code, unsigned version) {
     response.result(status_code);
     response.set(http::field::content_type, "text/html; charset=utf-8");
     const std::string heading = std::to_string(status_code) + " " + std::string(response.reason());
-    constexpr std::string_view art = R"(                   ___
-                  /   \
-                  |   |
-                  |   |
-               ___|   |___
-             /`   |   |   `\
-            |  ___|   |___  |
-            | /   |   |   \ |
-         ___| |   |   |   | |
-        /   | |   |   |   | |
-       |    | `---'---'---' |
-       |     \             /
-        \                 /
-         \               /
-          \             /
-           |           |)";
+    constexpr std::string_view art = R"(
+	                /´¯/)
+                    ,/¯../
+                   /..../
+             /´¯/'...'/´¯¯`·¸
+          /'/.../..../......./¨¯\
+        ('(...´...´.... ¯~/'...')
+         \.................'..../
+          ''...\.......... _.·´
+            \..............(
+             \.............\
+        )";
     std::ostringstream out;
     out << "<!doctype html>\n<html lang=\"en\">\n<head>\n"
         << "<meta charset=\"utf-8\">\n"
