@@ -21,6 +21,8 @@ beast-webserver /etc/beast-webserver/server.conf
   - [`site`](#site-host-document_root-cgi_root-certificate-private_key)
   - [`proxy`](#proxy-host-upstream_url-certificate-private_key-upstream_ca)
   - [`route`](#route-host-uri_prefix-upstream_url-upstream_ca)
+  - [`upload`](#upload-host-uri_prefix-directory-max_size)
+  - [`max_body_size`](#max_body_size-size)
   - [`proxy_timeout`](#proxy_timeout-seconds)
 - [3. Concurrency, Timeouts, and DoS Protection](#3-concurrency-timeouts-and-dos-protection)
   - [`threads`](#threads-count)
@@ -78,6 +80,8 @@ beast-webserver /etc/beast-webserver/server.conf
 | `site HOST ROOT CGI CERT KEY` | One of `site`/`proxy` | *(none)* | Existing dirs; `-` disables CGI or TLS |
 | `proxy HOST URL CERT KEY [CA]` | One of `site`/`proxy` | *(none)* | `http://` or `https://` authority; optional CA for `https://` |
 | `route HOST PREFIX URL [CA]` | No | *(none)* | Prefix starting with `/`; existing `site`/`proxy` host |
+| `upload HOST PREFIX DIR [MAX_SIZE]` | No | *(none)* | Prefix starting with `/`; existing `site` host & dir; `MAX_SIZE`: `1K`–`100M` or `-` |
+| `max_body_size SIZE` | No | `1M` | `1K`–`100M` (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer = MiB) |
 | `proxy_timeout SECONDS` | No | `15` | `1`–`3600` |
 | `threads COUNT` | No | `8` | `1`–`256` |
 | `max_connections COUNT` | No | `128` | `1`–`10000` |
@@ -232,6 +236,48 @@ route example.com /legacy http://127.0.0.1:4000/v2
 
 # Longest-prefix override for a sub-path over HTTPS with private CA
 route example.com /api/v2 https://127.0.0.1:9443/v2 tls/upstream-ca.pem
+```
+
+### `upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]`
+
+Adds a built-in `POST` upload/storage endpoint on an existing `site` host that atomically saves incoming `POST` request bodies as files inside `DIRECTORY`.
+
+| Field | Description |
+| --- | --- |
+| `HOST` | Hostname of a configured `site` (case-insensitive; cannot be a full-site `proxy` host; `upload` lines may appear before or after `site`). |
+| `URI_PREFIX` | Path prefix starting with `/` (same validation as `route`; cannot overlap `/cgi-bin` or duplicate a `route`/`upload` prefix on the same host). |
+| `DIRECTORY` | Path to an existing writable directory (relative to config directory unless absolute; canonicalized at startup). Keep outside `DOCUMENT_ROOT` and `CGI_ROOT` so uploaded files are never executed or served directly. |
+| `MAX_SIZE` | Optional per-endpoint body size limit (`1K`–`100M`, e.g. `5M`, `512K`, or `-` to inherit global `max_body_size`). |
+
+Behavior:
+- Accepts `POST` only (other HTTP methods return `405 Method Not Allowed` with `Allow: POST`).
+- **Named upload (`POST /upload/report.txt`):** Saves the raw body to `DIRECTORY/report.txt`. Filenames must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` not starting with `.` (invalid names or nested paths return `400 Bad Request`).
+- **Auto-named or header-named upload (`POST /upload` or `POST /upload/`):** Uses a validated `X-Filename` header if provided, otherwise generates `upload-<UTC>-<seq>.<ext>` (inferring `.txt`, `.json`, `.html`, `.csv`, `.xml`, `.png`, `.jpg`, `.gif`, `.webp`, `.pdf`, `.form`, or `.bin` from `Content-Type`).
+- Writes atomically via a temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`) and `rename()`, refusing to overwrite directories or symlinks (`409 Conflict`).
+- Responds with `201 Created`, `Location: <prefix>/<filename>`, and JSON `{"status":"created","filename":"<name>","bytes":<size>}`.
+
+```text
+# Accept POST uploads up to global max_body_size
+upload example.com /upload /var/lib/beast-webserver/uploads
+
+# Per-endpoint 25 MiB limit for media uploads
+upload example.com /media-upload /var/lib/beast-webserver/media 25M
+```
+
+### `max_body_size SIZE`
+
+Sets the default maximum HTTP request body size for `POST` (and other body-bearing methods) across CGI scripts (`/cgi-bin/*`), `proxy`/`route` upstreams, and `upload` endpoints without an explicit `MAX_SIZE`.
+
+- **Default:** `1M` (`1 MiB`)
+- **Range:** `1K`–`100M` (supports `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer defaults to MiB)
+- Requests exceeding the applicable limit (by `Content-Length` or while streaming chunked encoding) receive `413 Payload Too Large`.
+
+```text
+# Allow up to 10 MiB POST payloads (e.g. CGI form uploads or API JSON)
+max_body_size 10M
+
+# Tight 256 KiB limit for small APIs
+max_body_size 256K
 ```
 
 ### `proxy_timeout SECONDS`
@@ -627,9 +673,11 @@ https 0.0.0.0 443
 
 # Virtual hosts
 site example.com /var/www/example.com /var/www/cgi tls/fullchain.pem tls/privkey.pem
+upload example.com /upload /var/lib/beast-webserver/uploads 10M
 route example.com /api http://127.0.0.1:3000
 route example.com /ws http://127.0.0.1:3001/
 proxy app.example.com https://127.0.0.1:9443 tls/app.pem tls/app.key tls/upstream-ca.pem
+max_body_size 5M
 proxy_timeout 60
 
 # Concurrency and DoS limits
@@ -672,4 +720,5 @@ logfile /var/log/beast-webserver/server.log 25M 10
 | `HTTPS requires a site with a certificate` | An `https` listener is configured, but every `site` and `proxy` has `- -` for TLS. Provide a valid certificate and private key on at least one host. |
 | `... permanent ban requires ip_blacklist to be configured` | `PERM_COUNT` was supplied on `auto_blacklist`, `subnet_blacklist`, or `subnet_auto_detect` without an `ip_blacklist FILE` directive. Add `ip_blacklist` or remove/set `PERM_COUNT` to `-`. |
 | `Route references unknown host ...` | A `route` directive's `HOST` does not match any `site` or `proxy` hostname in the config. |
+| `Upload cannot be attached to a full-site proxy host ...` | An `upload` directive targeted a `proxy` host instead of a `site` host. Attach `upload` only to a `site`. |
 | `TLS certificate and key do not match` | The PEM files given to `site` or `proxy` are not a matching pair, or the key is encrypted (keys must be unencrypted PEM). |

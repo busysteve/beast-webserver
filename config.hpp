@@ -24,11 +24,19 @@ struct ProxyRoute {
     std::unique_ptr<ProxyUpstream> upstream;
 };
 
+struct UploadRoute {
+    std::string prefix;
+    std::vector<std::string> segments;
+    std::filesystem::path directory;
+    std::uint64_t max_bytes = 0; // 0 = inherit Config::max_body_size
+};
+
 struct Site {
     std::filesystem::path root;
     std::filesystem::path cgi;
     std::unique_ptr<ProxyUpstream> proxy;
     std::vector<ProxyRoute> routes;
+    std::vector<UploadRoute> uploads;
     std::unique_ptr<boost::asio::ssl::context> tls;
 };
 
@@ -44,6 +52,8 @@ struct Config {
     boost::asio::ssl::context* default_tls = nullptr;
     std::string default_tls_name;
     std::chrono::seconds proxy_timeout{15};
+    std::uint64_t max_body_size = 1024ULL * 1024ULL;
+    std::uint64_t max_allowed_body_size = 1024ULL * 1024ULL;
     std::filesystem::path ip_whitelist;
     std::filesystem::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};

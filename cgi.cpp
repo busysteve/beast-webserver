@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fcntl.h>
+#include <map>
 #include <memory>
 #include <poll.h>
 #include <signal.h>
@@ -110,10 +111,57 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
     if (cgi.tls) env.emplace_back("HTTPS=on");
     for (const auto& [name, field] : std::array{
              std::pair{"HTTP_ACCEPT", http::field::accept},
+             std::pair{"HTTP_ACCEPT_ENCODING", http::field::accept_encoding},
+             std::pair{"HTTP_ACCEPT_LANGUAGE", http::field::accept_language},
+             std::pair{"HTTP_CONTENT_ENCODING", http::field::content_encoding},
              std::pair{"HTTP_COOKIE", http::field::cookie},
+             std::pair{"HTTP_ORIGIN", http::field::origin},
+             std::pair{"HTTP_REFERER", http::field::referer},
              std::pair{"HTTP_USER_AGENT", http::field::user_agent}}) {
         if (req.count(field)) env.emplace_back(std::string(name) + "=" + std::string(req[field]));
     }
+    // Forward safe custom X-* request headers (e.g. X-CSRF-Token, X-Requested-With) as HTTP_X_*
+    // while strictly excluding Authorization and Proxy (httpoxy).
+    std::map<std::string, std::string> custom_headers;
+    constexpr std::size_t max_custom_headers = 32;
+    constexpr std::size_t max_custom_header_value = 4096;
+    for (const auto& field : req) {
+        auto raw_name = field.name_string();
+        if (raw_name.size() < 3 ||
+            !((raw_name[0] == 'X' || raw_name[0] == 'x') && raw_name[1] == '-'))
+            continue;
+        if (raw_name.size() > 64) continue;
+        std::string env_name = "HTTP_";
+        env_name.reserve(5 + raw_name.size());
+        bool valid_name = true;
+        for (char c : raw_name) {
+            if (c >= 'a' && c <= 'z') {
+                env_name.push_back(static_cast<char>(c - ('a' - 'A')));
+            } else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                env_name.push_back(c);
+            } else if (c == '-') {
+                env_name.push_back('_');
+            } else {
+                valid_name = false;
+                break;
+            }
+        }
+        if (!valid_name) continue;
+        auto val = field.value();
+        if (val.find('\0') != val.npos || val.find('\r') != val.npos || val.find('\n') != val.npos)
+            continue;
+        auto it = custom_headers.find(env_name);
+        if (it == custom_headers.end()) {
+            if (custom_headers.size() >= max_custom_headers) continue;
+            if (val.size() <= max_custom_header_value)
+                custom_headers.emplace(std::move(env_name), std::string(val));
+        } else if (it->second.size() + 2 + val.size() <= max_custom_header_value) {
+            it->second += ", ";
+            it->second.append(val.data(), val.size());
+        }
+    }
+    for (const auto& [name, value] : custom_headers)
+        env.emplace_back(name + "=" + value);
     std::vector<char*> environment;
     for (auto& entry : env) environment.push_back(entry.data());
     environment.push_back(nullptr);

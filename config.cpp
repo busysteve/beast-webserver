@@ -32,9 +32,8 @@ unsigned long long parse_uint_range(
     return value;
 }
 
-std::uint64_t parse_log_size(std::string_view text) {
-    constexpr const char* msg =
-        "Expected logfile max size (1K-10G, e.g. 10, 10M, 512K, 1G, 4096B)";
+std::uint64_t parse_byte_size(
+    std::string_view text, std::uint64_t min_bytes, std::uint64_t max_bytes, const char* msg) {
     if (text.empty()) throw std::runtime_error(msg);
     std::size_t digits_end = 0;
     while (digits_end < text.size() && text[digits_end] >= '0' && text[digits_end] <= '9')
@@ -55,12 +54,20 @@ std::uint64_t parse_log_size(std::string_view text) {
         throw std::runtime_error(msg);
     }
 
-    constexpr std::uint64_t min_bytes = 1024ULL;
-    constexpr std::uint64_t max_bytes = 10ULL * 1024ULL * 1024ULL * 1024ULL;
     auto count = parse_uint_range(text.substr(0, digits_end), 1, max_bytes / multiplier, msg);
     std::uint64_t total = static_cast<std::uint64_t>(count) * multiplier;
     if (total < min_bytes || total > max_bytes) throw std::runtime_error(msg);
     return total;
+}
+
+std::uint64_t parse_log_size(std::string_view text) {
+    return parse_byte_size(
+        text, 1024ULL, 10ULL * 1024ULL * 1024ULL * 1024ULL,
+        "Expected logfile max size (1K-10G, e.g. 10, 10M, 512K, 1G, 4096B)");
+}
+
+std::uint64_t parse_body_size(std::string_view text, const char* msg) {
+    return parse_byte_size(text, 1024ULL, 100ULL * 1024ULL * 1024ULL, msg);
 }
 
 int choose_certificate(SSL* connection, int* alert, void* data) noexcept {
@@ -171,7 +178,13 @@ void load_config(Config& config, const fs::path& path) {
         std::string host;
         ProxyRoute route;
     };
+    struct PendingUpload {
+        unsigned line;
+        std::string host;
+        UploadRoute upload;
+    };
     std::vector<PendingRoute> pending_routes;
+    std::vector<PendingUpload> pending_uploads;
     std::string line;
     unsigned number = 0;
     while (std::getline(input, line)) {
@@ -241,6 +254,39 @@ void load_config(Config& config, const fs::path& path) {
                     std::make_unique<ProxyUpstream>(parse_proxy_upstream(upstream, ca_path, true))
                 };
                 pending_routes.push_back({number, std::move(name), std::move(entry)});
+            } else if (directive == "upload") {
+                std::string name, prefix, dir, max_size_str;
+                if (!(fields >> name >> std::quoted(prefix) >> std::quoted(dir)))
+                    throw std::runtime_error("Expected upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]");
+                name = lower(name);
+                if (!hostname(name)) throw std::runtime_error("Invalid hostname");
+                std::vector<std::string> segments;
+                auto normalized_prefix = parse_route_prefix(prefix, segments);
+                if (normalized_prefix == "/cgi-bin" || normalized_prefix.starts_with("/cgi-bin/"))
+                    throw std::runtime_error("Upload URI prefix cannot overlap /cgi-bin");
+                auto canonical_dir = fs::canonical(base / dir);
+                if (!fs::is_directory(canonical_dir))
+                    throw std::runtime_error("Upload directory must be a directory");
+                std::uint64_t max_bytes = 0;
+                if (fields >> max_size_str) {
+                    if (max_size_str != "-") {
+                        max_bytes = parse_body_size(
+                            max_size_str,
+                            "Expected upload MAX_SIZE (1K-100M, e.g. 5M, 512K, or -)");
+                    }
+                }
+                pending_uploads.push_back({
+                    number,
+                    std::move(name),
+                    UploadRoute{std::move(normalized_prefix), std::move(segments),
+                                std::move(canonical_dir), max_bytes}
+                });
+            } else if (directive == "max_body_size") {
+                std::string size_str;
+                constexpr const char* body_msg =
+                    "Expected max_body_size (1K-100M, e.g. 1M, 10M, 512K)";
+                if (!(fields >> size_str)) throw std::runtime_error(body_msg);
+                config.max_body_size = parse_body_size(size_str, body_msg);
             } else if (directive == "proxy_timeout") {
                 std::string seconds_str;
                 if (!(fields >> seconds_str))
@@ -476,6 +522,33 @@ void load_config(Config& config, const fs::path& path) {
                 ": Duplicate route prefix " + pending.route.prefix);
         routes.push_back(std::move(pending.route));
     }
+    for (auto& pending : pending_uploads) {
+        auto site = config.sites.find(pending.host);
+        if (site == config.sites.end())
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Upload references unknown host " + pending.host);
+        if (site->second.proxy)
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Upload cannot be attached to a full-site proxy host " + pending.host);
+        auto& routes = site->second.routes;
+        if (std::any_of(routes.begin(), routes.end(), [&](const ProxyRoute& existing) {
+                return existing.prefix == pending.upload.prefix;
+            }))
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Upload prefix conflicts with route prefix " + pending.upload.prefix);
+        auto& uploads = site->second.uploads;
+        if (std::any_of(uploads.begin(), uploads.end(), [&](const UploadRoute& existing) {
+                return existing.prefix == pending.upload.prefix;
+            }))
+            throw std::runtime_error(
+                path.string() + ":" + std::to_string(pending.line) +
+                ": Duplicate upload prefix " + pending.upload.prefix);
+        uploads.push_back(std::move(pending.upload));
+    }
+    config.max_allowed_body_size = config.max_body_size;
     for (auto& [name, site] : config.sites) {
         std::sort(site.routes.begin(), site.routes.end(),
                   [](const ProxyRoute& a, const ProxyRoute& b) {
@@ -483,6 +556,16 @@ void load_config(Config& config, const fs::path& path) {
                           return a.segments.size() > b.segments.size();
                       return a.prefix.size() > b.prefix.size();
                   });
+        std::sort(site.uploads.begin(), site.uploads.end(),
+                  [](const UploadRoute& a, const UploadRoute& b) {
+                      if (a.segments.size() != b.segments.size())
+                          return a.segments.size() > b.segments.size();
+                      return a.prefix.size() > b.prefix.size();
+                  });
+        for (const auto& upload : site.uploads) {
+            if (upload.max_bytes > config.max_allowed_body_size)
+                config.max_allowed_body_size = upload.max_bytes;
+        }
     }
     if (config.sites.empty() || config.listeners.empty())
         throw std::runtime_error("Configure at least one site and listener");

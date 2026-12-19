@@ -154,6 +154,8 @@ sudo systemctl restart beast-webserver
 
 ## Configure sites and TLS
 
+See [CONFIG.md](CONFIG.md) for the complete directive reference and examples.
+
 Each `http IP PORT` or `https IP PORT` line adds a listener. Each
 `site HOST DOCUMENT_ROOT CGI_ROOT CERTIFICATE PRIVATE_KEY` line defines a
 virtual host, each `proxy HOST UPSTREAM_URL CERTIFICATE PRIVATE_KEY [UPSTREAM_CA]` line defines a full-site reverse proxy, and each `route HOST URI_PREFIX UPSTREAM_URL [UPSTREAM_CA]` line routes a URI prefix on an existing host to an upstream server. Paths are relative to the config file unless absolute. Double-quote paths that contain spaces. Use `-` to disable CGI or for both TLS fields on an HTTP-only site or proxy. Lines beginning with `#` are comments.
@@ -250,12 +252,20 @@ Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting t
 
 
 
-## Static files and CGI
+## Static files, POST uploads, and CGI
 
-Static files support GET and HEAD. A directory request serves its `index.html` when present. A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
+Static files support GET and HEAD. A directory request serves its `index.html` when present. To accept raw `POST` file uploads directly on a static site without writing a CGI script, add an `upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]` directive (keep `DIRECTORY` outside `DOCUMENT_ROOT` and `CGI_ROOT`):
 
-The server passes the request body on standard input and sets CGI variables including `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_LENGTH`, `CONTENT_TYPE`, and `SERVER_NAME`. Programs should write CGI headers, a blank line, and their body to standard output. `Status`, `Location`, and repeated response headers such as `Set-Cookie` are supported. The CGI URL addresses a single executable name.
+```text
+upload alpha.test /upload uploads 10M
+```
 
-The server closes the connection after one request. Worker threads (`threads`, default `8`), global concurrent connections (`max_connections`, default `128`), per-IP concurrent connections (`max_connections_per_ip`, default `16`), Slowloris/read timeout (`read_timeout`, default `10`s), and optional per-IP request rate limiting (`rate_limit MAX_REQUESTS WINDOW_SECONDS`, returning `429 Too Many Requests`) are all configurable. Request bodies are capped at 1 MiB, CGI output at 8 MiB, and CGI execution at 10 seconds (on a bounded CGI worker pool so slow scripts cannot starve I/O threads).
+`POST /upload/report.txt` saves the body atomically to `uploads/report.txt` (returning `201 Created` JSON with `Location: /upload/report.txt`); `POST /upload` uses `X-Filename` if provided or generates a unique timestamped filename based on `Content-Type`.
+
+A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory and supports `GET`, `POST`, and other HTTP methods. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
+
+The server passes the request body (URL-encoded forms, JSON, `multipart/form-data`, chunked or fixed-length binary payloads) on standard input and sets CGI variables including `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_LENGTH`, `CONTENT_TYPE`, `SERVER_NAME`, `HTTP_ORIGIN`, `HTTP_REFERER`, and safe `HTTP_X_*` custom headers (excluding `Authorization` and `Proxy`). Programs should write CGI headers, a blank line, and their body to standard output. `Status`, `Location`, and repeated response headers such as `Set-Cookie` are supported. The CGI URL addresses a single executable name.
+
+The server closes the connection after one request. Worker threads (`threads`, default `8`), global concurrent connections (`max_connections`, default `128`), per-IP concurrent connections (`max_connections_per_ip`, default `16`), Slowloris/read timeout (`read_timeout`, default `10`s), maximum request body size (`max_body_size`, default `1M`, range `1K`–`100M`), and optional per-IP request rate limiting (`rate_limit MAX_REQUESTS WINDOW_SECONDS`, returning `429 Too Many Requests`) are all configurable. CGI output is capped at 8 MiB and CGI execution at 10 seconds (on a bounded CGI worker pool so slow scripts cannot starve I/O threads).
 
 Each completed HTTP response logs a line with a UTC timestamp, client IP, protocol, host, method, path, and status (without query strings). Logs go to standard error by default, or to a size-rotated rolling log file configured via `logfile PATH [MAX_SIZE [MAX_FILES]]` (e.g. `logfile /var/log/beast-webserver/server.log 10M 5`).

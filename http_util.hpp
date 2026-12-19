@@ -41,5 +41,10 @@ void log_response(const Request& request, const ConnectionInfo& info, unsigned s
 bool valid_proxy_target(std::string_view target, http::verb method);
 bool match_route_prefix(std::string_view raw_path, const ProxyRoute& entry,
                         std::string_view& suffix);
+bool match_upload_prefix(std::string_view raw_path, const UploadRoute& entry,
+                         std::string_view& suffix);
+std::uint64_t body_limit_for_request(const Config& config, const Request& request);
+TextResponse handle_upload_request(const UploadRoute& upload, std::string_view suffix,
+                                   const Request& request);
 std::string build_route_target(const ProxyUpstream& upstream, std::string_view raw_target,
                                std::string_view suffix, std::string_view raw_query);

@@ -10,6 +10,7 @@
 - [Virtual Hosting and TLS (SNI)](#virtual-hosting-and-tls-sni)
 - [IP Access Control](#ip-access-control)
 - [Static File Serving](#static-file-serving)
+- [POST Requests and File Uploads](#post-requests-and-file-uploads)
 - [CGI Scripts](#cgi-scripts)
 - [Reverse Proxy](#reverse-proxy)
 - [Logging and Diagnostics](#logging-and-diagnostics)
@@ -247,6 +248,29 @@ route alpha.test /secure https://127.0.0.1:9443/backend tls/upstream-ca.pem
 | `URI_PREFIX` | URI prefix beginning with `/` (no `//`, `.`, `..`, `\`, `?`, `#`, or `%`). A trailing `/` on a non-root prefix (e.g. `/api/`) is normalized to `/api`. Must be unique per host after normalization. |
 | `UPSTREAM_URL` | `http://host[:port][/base_path]` or `https://host[:port][/base_path]` (supports DNS names, IPv4, and bracketed IPv6). When no path is present, the original request path is forwarded unchanged. When a path is present (such as `/` or `/v2`), the matched `URI_PREFIX` is replaced with that path. |
 | `UPSTREAM_CA` | Optional. Same as `proxy`: PEM CA bundle or self-signed cert for `https://` upstreams (`-` or omitted uses the system trust store). |
+
+#### `upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]`
+
+Adds a built-in `POST` upload/storage endpoint on an existing `site` host. Incoming `POST` bodies are atomically written into `DIRECTORY` (outside `DOCUMENT_ROOT` and `CGI_ROOT`), returning `201 Created` with a JSON summary and `Location` header.
+
+```text
+upload alpha.test /upload /var/lib/beast-webserver/uploads 10M
+```
+
+| Field | Description |
+| --- | --- |
+| `HOST` | Must match a configured `site` hostname (case-insensitive; cannot be a full-site `proxy` host). |
+| `URI_PREFIX` | URI prefix beginning with `/` (cannot overlap `/cgi-bin` or duplicate a `route`/`upload` prefix on the same host). |
+| `DIRECTORY` | Existing writable directory for uploaded files (canonicalized at startup). |
+| `MAX_SIZE` | Optional per-endpoint body limit (`1K`–`100M`, or `-` to inherit global `max_body_size`). |
+
+#### `max_body_size SIZE`
+
+Sets the default maximum HTTP request body size for `POST` (and other body-bearing methods) across CGI scripts, reverse proxy routes, and upload endpoints without an explicit `MAX_SIZE` (default: `1M`, allowed range: `1K`–`100M`). Supports `B`, `K`/`KB`, `M`/`MB`, `G`/`GB` suffixes (plain integer defaults to MiB).
+
+```text
+max_body_size 10M
+```
 
 #### `proxy_timeout SECONDS`
 
@@ -593,6 +617,68 @@ File extensions are matched case-insensitively:
 
 ---
 
+## POST Requests and File Uploads
+
+`beast-webserver` supports `POST` (with fixed `Content-Length`, `Transfer-Encoding: chunked`, and `Expect: 100-continue`) across three handlers:
+
+1. **CGI scripts (`/cgi-bin/<name>`):** Passes the exact raw POST body (form data, JSON, `multipart/form-data`, or binary) on `stdin` alongside `REQUEST_METHOD=POST`, `CONTENT_LENGTH`, `CONTENT_TYPE`, and forwarded `HTTP_*` headers.
+2. **Built-in upload endpoints (`upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]`):** Atomically saves raw `POST` bodies into `DIRECTORY` and responds with `201 Created` JSON.
+3. **Reverse proxy (`proxy` and `route`):** Forwards `POST` requests, headers, and bodies verbatim to upstream HTTP/HTTPS backends.
+
+Plain static file paths (not matched by `route`, `/cgi-bin/`, or `upload`) reject `POST` with `405 Method Not Allowed` (`Allow: GET, HEAD`).
+
+### Upload Endpoint Usage
+
+Given `upload alpha.test /upload /var/lib/beast-webserver/uploads 10M`:
+
+```sh
+# 1. Named upload (saved as uploads/report.txt)
+curl -H 'Host: alpha.test' --data-binary @report.txt \
+  http://127.0.0.1:8080/upload/report.txt
+
+# 2. Auto-named upload (saved as uploads/upload-<UTC>-<seq>.json based on Content-Type)
+curl -H 'Host: alpha.test' -H 'Content-Type: application/json' \
+  --data '{"hello":"world"}' http://127.0.0.1:8080/upload
+
+# 3. Header-named upload (saved as uploads/photo.png)
+curl -H 'Host: alpha.test' -H 'X-Filename: photo.png' \
+  --data-binary @photo.png http://127.0.0.1:8080/upload
+```
+
+Response (`201 Created`):
+
+```json
+{"status":"created","filename":"report.txt","bytes":1024}
+```
+
+- Filenames must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` and must not start with `.` (invalid names or nested paths return `400 Bad Request`).
+- Files are written atomically via temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0640`) and `rename()`; symlinks and directories at the destination return `409 Conflict`.
+- Non-`POST` methods to an `upload` prefix return `405 Method Not Allowed` with `Allow: POST`.
+- Always place `DIRECTORY` outside `DOCUMENT_ROOT` and `CGI_ROOT`.
+
+### CGI POST Examples
+
+```sh
+# URL-encoded form data
+curl -H 'Host: alpha.test' --data 'user=alice&role=admin' \
+  http://127.0.0.1:8080/cgi-bin/echo.sh
+
+# JSON payload with custom header (available to CGI as HTTP_X_CSRF_TOKEN)
+curl -H 'Host: alpha.test' -H 'Content-Type: application/json' \
+  -H 'X-CSRF-Token: abc123' --data '{"action":"ping"}' \
+  http://127.0.0.1:8080/cgi-bin/echo.sh
+
+# Multipart form upload (raw multipart payload + boundary passed on stdin)
+curl -H 'Host: alpha.test' -F 'note=hello' -F 'file=@example/alpha/index.html' \
+  http://127.0.0.1:8080/cgi-bin/echo.sh
+
+# Chunked POST
+curl -H 'Host: alpha.test' -H 'Transfer-Encoding: chunked' \
+  --data 'streamed payload' http://127.0.0.1:8080/cgi-bin/echo.sh
+```
+
+---
+
 ## CGI Scripts
 
 ### Routing and Execution Rules
@@ -630,10 +716,16 @@ The server starts CGI processes with a clean environment (the server's own envir
 | `HTTP_HOST` | Value of the request `Host` header |
 | `HTTPS` | `on` (set **only** for HTTPS requests) |
 | `HTTP_ACCEPT` | Value of `Accept` header (set only if present) |
+| `HTTP_ACCEPT_ENCODING` | Value of `Accept-Encoding` header (set only if present) |
+| `HTTP_ACCEPT_LANGUAGE` | Value of `Accept-Language` header (set only if present) |
+| `HTTP_CONTENT_ENCODING` | Value of `Content-Encoding` header (set only if present) |
 | `HTTP_COOKIE` | Value of `Cookie` header (set only if present) |
+| `HTTP_ORIGIN` | Value of `Origin` header (set only if present) |
+| `HTTP_REFERER` | Value of `Referer` header (set only if present) |
 | `HTTP_USER_AGENT` | Value of `User-Agent` header (set only if present) |
+| `HTTP_X_*` | Safe custom `X-*` request headers (uppercased with `-` → `_`, e.g. `X-CSRF-Token` → `HTTP_X_CSRF_TOKEN`, `X-Requested-With` → `HTTP_X_REQUESTED_WITH`; up to 32 headers, 4 KiB max value each) |
 
-> Other request headers (such as `Authorization` or custom `X-*` headers) are not passed to CGI processes.
+> Sensitive/unsafe headers such as `Authorization` and `Proxy` (`HTTP_PROXY`, CVE-2016-5385) are never forwarded to CGI processes.
 
 ### CGI Output Format
 
@@ -754,12 +846,14 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `100 Continue` | Interim response sent when an HTTP/1.1 client sends `Expect: 100-continue`. |
 | `101 Switching Protocols` | WebSocket upgrade accepted by a proxied upstream (`proxy` or `route`). |
 | `200 OK` | Static file served (or default CGI status). |
+| `201 Created` | File saved by a configured `upload` endpoint (`POST`). |
 | `302 Found` | Default CGI status when `Location` is set without `Status`. |
-| `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
-| `403 Forbidden` | Client IP matched `ip_blacklist`, was not present in a configured `ip_whitelist`, or was temporarily blocked by `auto_blacklist`. |
+| `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid upload filename, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
+| `403 Forbidden` | Client IP matched `ip_blacklist`, was not present in a configured `ip_whitelist`, or was temporarily blocked by `auto_blacklist`, `subnet_blacklist`, or `subnet_auto_detect`. |
 | `404 Not Found` | Unknown `Host`, missing static file/directory `index.html`, symlink escaping root, disabled CGI, or missing CGI executable. |
-| `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (includes `Allow: GET, HEAD`), or `CONNECT` request to a reverse proxy. |
-| `413 Payload Too Large` | Request body exceeds 1 MiB. |
+| `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (`Allow: GET, HEAD`), non-`POST` request to an `upload` endpoint (`Allow: POST`), or `CONNECT` request to a reverse proxy. |
+| `409 Conflict` | `upload` destination path exists as a directory or symlink rather than a regular file. |
+| `413 Payload Too Large` | Request body exceeds `max_body_size` (default `1 MiB`) or the matched `upload` endpoint's `MAX_SIZE`. |
 | `417 Expectation Failed` | Unsupported `Expect` header value or `Expect` sent with HTTP/1.0. |
 | `421 Misdirected Request` | HTTP `Host` header on an HTTPS connection does not match the SNI-selected site. |
 | `429 Too Many Requests` | Client IP exceeded the configured `rate_limit` (includes `Retry-After` header). |
@@ -782,7 +876,7 @@ These values are compiled into the server and are not currently configurable at 
 | Dedicated UI listener connections | `8` (isolated from public `max_connections`) |
 | Persistent connections (keep-alive) | Disabled (`Connection: close` after every request) |
 | Client request header size limit | `16 KiB` |
-| Client request body size limit | `1 MiB` |
+| Client request body size limit | `1 MiB` default (configurable via `max_body_size` and per-endpoint `upload ... MAX_SIZE`, `1K`–`100M`) |
 | Client TLS handshake + request read timeout | `10 s` total default (configurable via `read_timeout`, `1`–`300 s`) |
 | Client response write timeout | `15 s` |
 | TLS renegotiation & compression | Disabled (`SSL_OP_NO_RENEGOTIATION`, `SSL_OP_NO_COMPRESSION`) |

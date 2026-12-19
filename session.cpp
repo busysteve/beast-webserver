@@ -129,6 +129,16 @@ net::awaitable<Response> route(
             net::use_awaitable);
     }
 
+    if (!site->second.uploads.empty()) {
+        auto raw_path = target.substr(0, query_start);
+        for (const auto& entry : site->second.uploads) {
+            std::string_view suffix;
+            if (match_upload_prefix(raw_path, entry, suffix)) {
+                co_return handle_upload_request(entry, suffix, request);
+            }
+        }
+    }
+
     if (request.method() != http::verb::get && request.method() != http::verb::head) {
         auto response = error(http::status::method_not_allowed);
         response.set(http::field::allow, "GET, HEAD");
@@ -177,11 +187,11 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
                                 std::chrono::steady_clock::time_point read_deadline) {
     auto& transport = beast::get_lowest_layer(stream);
     constexpr std::size_t max_header = 16 * 1024;
-    constexpr std::size_t max_body = 1024 * 1024;
+    const auto max_body = static_cast<std::size_t>(config.max_allowed_body_size);
     beast::flat_buffer buffer{max_header + max_body + 64 * 1024};
     http::request_parser<http::string_body> parser;
     parser.header_limit(max_header);
-    parser.body_limit(max_body);
+    parser.body_limit(config.max_allowed_body_size);
     transport.expires_at(read_deadline);
     beast::error_code ec;
     auto token = net::redirect_error(net::use_awaitable, ec);
@@ -213,6 +223,15 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
             co_await send(stream, response, parser.get(), info, &metrics);
             co_return;
         }
+    }
+    if (!ec) {
+        const auto endpoint_limit = body_limit_for_request(config, parser.get());
+        if (parser.content_length() && *parser.content_length() > endpoint_limit) {
+            auto response = error_response(http::status::payload_too_large, version == 10 ? 10 : 11);
+            co_await send(stream, response, parser.get(), info, &metrics);
+            co_return;
+        }
+        parser.body_limit(endpoint_limit);
     }
     if (!ec && parser.get().count(http::field::expect)) {
         if (version != 11 || !beast::iequals(parser.get()[http::field::expect], "100-continue")) {
