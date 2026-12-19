@@ -191,17 +191,16 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
     if (!ec) {
         auto decision = ip_filter.check(info.remote_ip);
         if (decision != IpDecision::allow) {
-            bool blacklisted = is_blacklist_decision(decision);
-            if (blacklisted && config.block_close) {
+            auto action = block_action_for(config, decision);
+            if (is_blacklist_decision(decision) && action.close) {
                 metrics.record_hit(403);
                 log_closed(info.remote_address, !info.tls_name.empty());
                 co_return;
             }
-            unsigned code = blacklisted ? config.block_status : 403u;
             unsigned http_ver = version == 10 ? 10 : 11;
-            auto response = (blacklisted && config.block_ascii)
-                ? blocked_ascii_response(code, http_ver)
-                : error_response_code(code, http_ver);
+            auto response = (is_blacklist_decision(decision) && action.ascii)
+                ? blocked_ascii_response(action.status, http_ver)
+                : error_response_code(action.status, http_ver);
             co_await send(stream, response, parser.get(), info, &metrics);
             co_return;
         }
@@ -231,21 +230,22 @@ net::awaitable<void> serve_http(Stream& stream, const Config& config,
         if (ec.category() == make_error_code(http::error::bad_method).category() &&
             ec != http::error::end_of_stream && ec != http::error::partial_message) {
             auto decision = ip_filter.check(info.remote_ip);
+            auto action = block_action_for(config, decision);
             bool blacklisted = is_blacklist_decision(decision);
-            if (blacklisted && config.block_close) {
+            if (blacklisted && action.close) {
                 metrics.record_hit(403);
                 log_closed(info.remote_address, !info.tls_name.empty());
                 co_return;
             }
             unsigned code = decision != IpDecision::allow
-                ? (blacklisted ? config.block_status : 403u)
+                ? action.status
                 : (ec == http::error::body_limit ? 413u
                    : ec == http::error::header_limit ? 431u
                    : 400u);
             if (decision == IpDecision::allow && code == 400u)
                 ip_filter.record_offense(info.remote_ip);
             unsigned http_ver = version == 10 ? 10 : 11;
-            auto response = (blacklisted && config.block_ascii)
+            auto response = (blacklisted && action.ascii)
                 ? blocked_ascii_response(code, http_ver)
                 : error_response_code(code, http_ver);
             co_await send(stream, response, parser.get(), info, &metrics);

@@ -32,6 +32,12 @@ struct Site {
     std::unique_ptr<boost::asio::ssl::context> tls;
 };
 
+struct BlockAction {
+    bool close = false;
+    bool ascii = false;
+    unsigned status = 403;
+};
+
 struct Config {
     std::map<std::string, Site, std::less<>> sites;
     std::vector<std::pair<boost::asio::ip::tcp::endpoint, bool>> listeners;
@@ -42,9 +48,9 @@ struct Config {
     std::filesystem::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
-    bool block_close = false;
-    bool block_ascii = false;
-    unsigned block_status = 403;
+    SubnetBlacklistConfig subnet_blacklist;
+    BlockAction block_action;
+    std::optional<BlockAction> subnet_block_action;
     DosConfig dos;
     LogConfig log;
     std::optional<boost::asio::ip::tcp::endpoint> ui_endpoint;

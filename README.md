@@ -231,9 +231,18 @@ Optional automatic blacklisting temporarily blocks clients that trigger repeated
 auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
 ```
 
-Entries track each client IP's error count and last offense timestamp. If `AGE_SECONDS` elapses since the last error before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client receives `403 Forbidden` for `BLOCK_SECONDS`. If optional `PERM_COUNT` is set (requires `ip_blacklist`), any IP auto-blocked `PERM_COUNT` times is permanently appended to the `ip_blacklist` file and blocked immediately in memory. Whitelisted IPs take priority and are exempt from auto-blacklisting.
+Entries track each client IP's error count and last offense timestamp. If `AGE_SECONDS` elapses since the last error before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client is blocked for `BLOCK_SECONDS` using `block_response`. If optional `PERM_COUNT` is set (requires `ip_blacklist`), any IP auto-blocked `PERM_COUNT` times is permanently appended to the `ip_blacklist` file and blocked immediately in memory. Whitelisted IPs take priority and are exempt from auto-blacklisting.
 
-Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting to `127.0.0.1`) to expose a lightweight read-only status UI (`/` for HTML, `/api/state` for JSON) showing webserver and system uptime, rolling 1-hour and 24-hour good vs. bad hit counts (excluding `ui_port` requests), and the live whitelist, blacklist, and auto-blacklist state. Set `ui_log off` to disable access logging for `ui_port` requests.
+Optional subnet-level offense detection aggregates `4xx`/`5xx` errors across all non-whitelisted IPs within the same IPv4/IPv6 CIDR and supports its own blocking response rule:
+
+```text
+subnet_blacklist IPV4_PREFIX IPV6_PREFIX MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
+subnet_block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]
+```
+
+For example, `subnet_blacklist 24 64 25 300 1800 2` tracks errors per `/24` (IPv4) and `/64` (IPv6) subnet, blocks the entire subnet for 1800s after 25 errors within 300s, and permanently appends the subnet CIDR to `ip_blacklist` after 2 subnet blocks. Use `subnet_block_response` to handle subnet blocks differently from per-IP `block_response` (for example, `block_response finger 403` for single IPs and `subnet_block_response close` for subnets); if omitted, `subnet_block_response` inherits `block_response`. Whitelisted IPs remain exempt from both subnet offense counting and subnet blocks.
+
+Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting to `127.0.0.1`) to expose a lightweight read-only status UI (`/` for HTML, `/api/state` for JSON) showing webserver and system uptime, rolling 1-hour and 24-hour good vs. bad hit counts (excluding `ui_port` requests), and the live whitelist, blacklist, auto-blacklist, and subnet-blacklist state. Set `ui_log off` to disable access logging for `ui_port` requests.
 
 ![Screenshot](./IP-Blocking-Monitor.png)
 

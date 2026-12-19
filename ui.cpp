@@ -102,6 +102,24 @@ void write_json_string_array(std::ostringstream& out, const std::vector<std::str
     out << ']';
 }
 
+void write_json_offense_entries(
+    std::ostringstream& out, const std::vector<AutoBlacklistEntryState>& entries) {
+    out << '[';
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) out << ',';
+        const auto& entry = entries[i];
+        out << "{"
+            << "\"ip\":" << escape_json(entry.ip) << ","
+            << "\"count\":" << entry.count << ","
+            << "\"block_count\":" << entry.block_count << ","
+            << "\"blocked\":" << (entry.blocked ? "true" : "false") << ","
+            << "\"seconds_since_last\":" << entry.seconds_since_last << ","
+            << "\"seconds_remaining\":" << entry.seconds_remaining
+            << "}";
+    }
+    out << ']';
+}
+
 std::string render_json(const IpFilterState& state, const MetricsSnapshot& metrics) {
     std::ostringstream out;
     out << "{"
@@ -145,20 +163,20 @@ std::string render_json(const IpFilterState& state, const MetricsSnapshot& metri
         << "\"age_seconds\":" << state.auto_config.age.count() << ","
         << "\"block_seconds\":" << state.auto_config.block_duration.count() << ","
         << "\"permanent_after\":" << state.auto_config.permanent_after << ","
-        << "\"entries\":[";
-    for (std::size_t i = 0; i < state.auto_entries.size(); ++i) {
-        if (i > 0) out << ',';
-        const auto& entry = state.auto_entries[i];
-        out << "{"
-            << "\"ip\":" << escape_json(entry.ip) << ","
-            << "\"count\":" << entry.count << ","
-            << "\"block_count\":" << entry.block_count << ","
-            << "\"blocked\":" << (entry.blocked ? "true" : "false") << ","
-            << "\"seconds_since_last\":" << entry.seconds_since_last << ","
-            << "\"seconds_remaining\":" << entry.seconds_remaining
-            << "}";
-    }
-    out << "]}}\n";
+        << "\"entries\":";
+    write_json_offense_entries(out, state.auto_entries);
+    out << "},"
+        << "\"subnet_blacklist\":{"
+        << "\"enabled\":" << (state.subnet_config.enabled ? "true" : "false") << ","
+        << "\"ipv4_prefix\":" << state.subnet_config.ipv4_prefix << ","
+        << "\"ipv6_prefix\":" << state.subnet_config.ipv6_prefix << ","
+        << "\"max_count\":" << state.subnet_config.max_count << ","
+        << "\"age_seconds\":" << state.subnet_config.age.count() << ","
+        << "\"block_seconds\":" << state.subnet_config.block_duration.count() << ","
+        << "\"permanent_after\":" << state.subnet_config.permanent_after << ","
+        << "\"entries\":";
+    write_json_offense_entries(out, state.subnet_entries);
+    out << "}}\n";
     return out.str();
 }
 
@@ -203,6 +221,12 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
     for (const auto& entry : state.auto_entries) {
         if (entry.blocked) ++auto_blocked;
         else ++auto_tracking;
+    }
+    std::size_t subnet_blocked = 0;
+    std::size_t subnet_tracking = 0;
+    for (const auto& entry : state.subnet_entries) {
+        if (entry.blocked) ++subnet_blocked;
+        else ++subnet_tracking;
     }
 
     std::ostringstream out;
@@ -293,6 +317,13 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
         << (state.auto_config.enabled ? std::to_string(auto_blocked) : "Off") << "</div></div>"
         << "<div class=\"stat\"><div class=\"label\">Auto-Tracking</div><div class=\"value\">"
         << (state.auto_config.enabled ? std::to_string(auto_tracking) : "Off") << "</div></div>"
+        << "<div class=\"stat\"><div class=\"label\">Subnet-Blocked</div><div class=\"value\">"
+        << (state.subnet_config.enabled ? std::to_string(subnet_blocked) : "Off")
+        << "</div>"
+        << (state.subnet_config.enabled
+                ? ("<div class=\"detail\">Tracking: " + std::to_string(subnet_tracking) + "</div>")
+                : "")
+        << "</div>"
         << "</div>\n";
 
     // Auto-blacklist card
@@ -328,6 +359,51 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
                     << "<td>" << entry.block_count;
                 if (state.auto_config.permanent_after > 0)
                     out << " / " << state.auto_config.permanent_after;
+                out << "</td>"
+                    << "<td>" << escape_html(format_duration(entry.seconds_since_last)) << " ago</td>"
+                    << "<td>" << (entry.blocked ? "Unblocks in " : "Ages off in ")
+                    << escape_html(format_duration(entry.seconds_remaining)) << "</td></tr>";
+            }
+            out << "</tbody></table>";
+        }
+    }
+    out << "</section>\n";
+
+    // Subnet-blacklist card
+    out << "<section class=\"card\" style=\"margin-top:16px\">"
+        << "<div class=\"card-head\"><h2>Subnet Blacklist</h2>"
+        << "<span class=\"badge " << (state.subnet_config.enabled ? "ok" : "muted") << "\">"
+        << (state.subnet_config.enabled ? "ENABLED" : "DISABLED") << "</span></div>";
+    if (!state.subnet_config.enabled) {
+        out << "<p class=\"empty\">Not configured.</p>";
+    } else {
+        out << "<dl class=\"meta\">"
+            << "<div><dt>IPv4 prefix</dt><dd>/" << state.subnet_config.ipv4_prefix << "</dd></div>"
+            << "<div><dt>IPv6 prefix</dt><dd>/" << state.subnet_config.ipv6_prefix << "</dd></div>"
+            << "<div><dt>Max error count</dt><dd>" << state.subnet_config.max_count << "</dd></div>"
+            << "<div><dt>Age-off window</dt><dd>" << state.subnet_config.age.count() << "s</dd></div>"
+            << "<div><dt>Block duration</dt><dd>" << state.subnet_config.block_duration.count() << "s</dd></div>"
+            << "<div><dt>Permanent ban</dt><dd>"
+            << (state.subnet_config.permanent_after > 0
+                    ? ("After " + std::to_string(state.subnet_config.permanent_after) +
+                       (state.subnet_config.permanent_after == 1 ? " subnet-block" : " subnet-blocks"))
+                    : "Disabled")
+            << "</dd></div>"
+            << "</dl>";
+        if (state.subnet_entries.empty()) {
+            out << "<p class=\"empty\">No active tracked or blocked subnets.</p>";
+        } else {
+            out << "<table><thead><tr>"
+                << "<th>Subnet</th><th>Status</th><th>Error Count</th><th>Subnet-Blocks</th>"
+                << "<th>Last Offense</th><th>Expires</th></tr></thead><tbody>";
+            for (const auto& entry : state.subnet_entries) {
+                out << "<tr><td><code>" << escape_html(entry.ip) << "</code></td>"
+                    << "<td><span class=\"badge " << (entry.blocked ? "bad" : "warn") << "\">"
+                    << (entry.blocked ? "BLOCKED" : "TRACKING") << "</span></td>"
+                    << "<td>" << entry.count << " / " << state.subnet_config.max_count << "</td>"
+                    << "<td>" << entry.block_count;
+                if (state.subnet_config.permanent_after > 0)
+                    out << " / " << state.subnet_config.permanent_after;
                 out << "</td>"
                     << "<td>" << escape_html(format_duration(entry.seconds_since_last)) << " ago</td>"
                     << "<td>" << (entry.blocked ? "Unblocks in " : "Ages off in ")

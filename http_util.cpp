@@ -145,7 +145,17 @@ TextResponse error_response(http::status status, unsigned version) {
 }
 
 bool is_blacklist_decision(IpDecision decision) {
-    return decision == IpDecision::blacklisted || decision == IpDecision::auto_blacklisted;
+    return decision == IpDecision::blacklisted ||
+           decision == IpDecision::auto_blacklisted ||
+           decision == IpDecision::subnet_blacklisted;
+}
+
+BlockAction block_action_for(const Config& config, IpDecision decision) {
+    if (decision == IpDecision::subnet_blacklisted && config.subnet_block_action)
+        return *config.subnet_block_action;
+    if (is_blacklist_decision(decision))
+        return config.block_action;
+    return {false, false, 403};
 }
 
 std::string log_field(std::string_view value) {

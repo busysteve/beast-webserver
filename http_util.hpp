@@ -32,6 +32,7 @@ TextResponse error_response_code(unsigned status_code, unsigned version);
 TextResponse error_response(http::status status, unsigned version);
 TextResponse blocked_ascii_response(unsigned status_code, unsigned version);
 bool is_blacklist_decision(IpDecision decision);
+BlockAction block_action_for(const Config& config, IpDecision decision);
 
 std::string log_field(std::string_view value);
 void log_closed(const std::string& remote_address, bool tls);

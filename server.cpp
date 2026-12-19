@@ -58,10 +58,17 @@ class Server {
     }
 
     void schedule_auto_blacklist_prune() {
-        if (!ip_filter_.auto_blacklist_enabled()) return;
-        auto interval = std::clamp(
-            std::min(config_.auto_blacklist.age, config_.auto_blacklist.block_duration),
-            1s, 60s);
+        if (!ip_filter_.auto_blacklist_enabled() && !ip_filter_.subnet_blacklist_enabled()) return;
+        std::chrono::seconds interval = 60s;
+        if (ip_filter_.auto_blacklist_enabled()) {
+            interval = std::min(interval,
+                std::min(config_.auto_blacklist.age, config_.auto_blacklist.block_duration));
+        }
+        if (ip_filter_.subnet_blacklist_enabled()) {
+            interval = std::min(interval,
+                std::min(config_.subnet_blacklist.age, config_.subnet_blacklist.block_duration));
+        }
+        interval = std::clamp(interval, 1s, 60s);
         auto_blacklist_timer_.expires_after(interval);
         auto_blacklist_timer_.async_wait([this](boost::system::error_code ec) {
             if (ec) return;
@@ -114,8 +121,9 @@ class Server {
                     boost::system::error_code ep_ec;
                     auto remote_ep = socket->remote_endpoint(ep_ec);
                     if (!ep_ec) {
-                        if (config_.block_close &&
-                            is_blacklist_decision(ip_filter_.check(remote_ep.address()))) {
+                        auto decision = ip_filter_.check(remote_ep.address());
+                        if (is_blacklist_decision(decision) &&
+                            block_action_for(config_, decision).close) {
                             boost::system::error_code ignored;
                             socket->close(ignored);
                             metrics_.record_hit(403);
@@ -162,6 +170,7 @@ public:
         Logger::instance().configure(config_.log);
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
         ip_filter_.configure_auto_blacklist(config_.auto_blacklist);
+        ip_filter_.configure_subnet_blacklist(config_.subnet_blacklist);
         dos_guard_.configure(config_.dos);
         for (const auto& [endpoint, tls] : config.listeners) {
             auto listener = std::make_unique<tcp::acceptor>(accept_context_);

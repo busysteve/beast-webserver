@@ -127,6 +127,27 @@ std::string parse_route_prefix(std::string_view raw, std::vector<std::string>& s
     return std::string(raw);
 }
 
+BlockAction parse_block_action(std::istringstream& fields, const char* directive_name) {
+    std::string msg = std::string("Expected ") + directive_name +
+                      " close, finger [400-599], or HTTP status code (400-599)";
+    std::string value;
+    if (!(fields >> value)) throw std::runtime_error(msg);
+    auto mode = lower(value);
+    if (mode == "close") {
+        return {true, false, 403};
+    }
+    if (mode == "finger" || mode == "ascii") {
+        unsigned status = 403;
+        std::string code_str;
+        if (fields >> code_str) {
+            status = static_cast<unsigned>(parse_uint_range(code_str, 400, 599, msg.c_str()));
+        }
+        return {false, true, status};
+    }
+    unsigned status = static_cast<unsigned>(parse_uint_range(value, 400, 599, msg.c_str()));
+    return {false, false, status};
+}
+
 } // namespace
 
 std::string lower(std::string_view value) {
@@ -304,30 +325,37 @@ void load_config(Config& config, const fs::path& path) {
                     std::chrono::seconds(block_seconds),
                     permanent_after
                 };
-            } else if (directive == "block_response") {
-                std::string value;
-                constexpr const char* msg =
-                    "Expected block_response close, finger [400-599], or HTTP status code (400-599)";
-                if (!(fields >> value)) throw std::runtime_error(msg);
-                auto mode = lower(value);
-                if (mode == "close") {
-                    config.block_close = true;
-                    config.block_ascii = false;
-                } else if (mode == "finger" || mode == "ascii") {
-                    config.block_close = false;
-                    config.block_ascii = true;
-                    config.block_status = 403;
-                    std::string code_str;
-                    if (fields >> code_str) {
-                        config.block_status = static_cast<unsigned>(
-                            parse_uint_range(code_str, 400, 599, msg));
+            } else if (directive == "subnet_blacklist") {
+                std::string v4_str, v6_str, max_str, age_str, block_str, perm_str;
+                constexpr const char* subnet_msg =
+                    "Expected subnet_blacklist IPV4_PREFIX (8-31), IPV6_PREFIX (16-127), MAX_COUNT (1-100000), AGE_SECONDS (1-86400), BLOCK_SECONDS (1-604800), and optional PERM_COUNT (1-1000)";
+                if (!(fields >> v4_str >> v6_str >> max_str >> age_str >> block_str))
+                    throw std::runtime_error(subnet_msg);
+                auto v4_prefix = static_cast<unsigned>(parse_uint_range(v4_str, 8, 31, subnet_msg));
+                auto v6_prefix = static_cast<unsigned>(parse_uint_range(v6_str, 16, 127, subnet_msg));
+                auto max_count = static_cast<unsigned>(parse_uint_range(max_str, 1, 100000, subnet_msg));
+                auto age_seconds = parse_uint_range(age_str, 1, 86400, subnet_msg);
+                auto block_seconds = parse_uint_range(block_str, 1, 604800, subnet_msg);
+                unsigned permanent_after = 0;
+                if (fields >> perm_str) {
+                    if (perm_str != "-") {
+                        permanent_after = static_cast<unsigned>(
+                            parse_uint_range(perm_str, 1, 1000, subnet_msg));
                     }
-                } else {
-                    config.block_status = static_cast<unsigned>(
-                        parse_uint_range(value, 400, 599, msg));
-                    config.block_close = false;
-                    config.block_ascii = false;
                 }
+                config.subnet_blacklist = {
+                    true,
+                    v4_prefix,
+                    v6_prefix,
+                    max_count,
+                    std::chrono::seconds(age_seconds),
+                    std::chrono::seconds(block_seconds),
+                    permanent_after
+                };
+            } else if (directive == "block_response") {
+                config.block_action = parse_block_action(fields, "block_response");
+            } else if (directive == "subnet_block_response") {
+                config.subnet_block_action = parse_block_action(fields, "subnet_block_response");
             } else if (directive == "ui_port") {
                 std::string first, second;
                 if (!(fields >> first))
@@ -414,4 +442,6 @@ void load_config(Config& config, const fs::path& path) {
             throw std::runtime_error("HTTPS requires a site with a certificate");
     if (config.auto_blacklist.permanent_after > 0 && config.ip_blacklist.empty())
         throw std::runtime_error("auto_blacklist permanent ban requires ip_blacklist to be configured");
+    if (config.subnet_blacklist.permanent_after > 0 && config.ip_blacklist.empty())
+        throw std::runtime_error("subnet_blacklist permanent ban requires ip_blacklist to be configured");
 }

@@ -339,9 +339,30 @@ auto_blacklist 10 300 600 3
 | `BLOCK_SECONDS` | Duration in seconds to block the client with `403 Forbidden` once `MAX_COUNT` is reached (`1`–`604800`). |
 | `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After an IP is auto-blocked `PERM_COUNT` times, it is immediately added to the in-memory blacklist and permanently appended to the `ip_blacklist` file with a UTC timestamp comment. |
 
+#### `subnet_blacklist IPV4_PREFIX IPV6_PREFIX MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]`
+
+Optional. Enables automatic subnet-level offense detection and blocking by aggregating `4xx`/`5xx` error responses across all non-whitelisted client IPs sharing the same IPv4 or IPv6 network prefix, with optional permanent CIDR promotion into `ip_blacklist`.
+
+```text
+# Temporary subnet blocking only (/24 IPv4, /64 IPv6)
+subnet_blacklist 24 64 25 300 1800
+
+# Permanently append the offending CIDR to ip_blacklist after 2 subnet blocks
+subnet_blacklist 24 64 25 300 1800 2
+```
+
+| Field | Description |
+| --- | --- |
+| `IPV4_PREFIX` | IPv4 CIDR prefix length for grouping client IPs (`8`–`31`, e.g. `24` for `/24`). |
+| `IPV6_PREFIX` | IPv6 CIDR prefix length for grouping client IPs (`16`–`127`, e.g. `64` for `/64`). |
+| `MAX_COUNT` | Total error responses across the subnet required to trigger a subnet block (`1`–`100000`). |
+| `AGE_SECONDS` | Seconds after the subnet's last error before an unblocked entry ages off (`1`–`86400`). |
+| `BLOCK_SECONDS` | Duration in seconds to block all non-whitelisted IPs in the subnet once `MAX_COUNT` is reached (`1`–`604800`). |
+| `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After a subnet is blocked `PERM_COUNT` times, its CIDR (e.g. `203.0.113.0/24` or `2001:db8::/64`) is immediately added to the in-memory blacklist and permanently appended to the `ip_blacklist` file with a UTC timestamp comment. |
+
 #### `block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
 
-Configures how `beast-webserver` responds to clients blocked by `ip_blacklist` or `auto_blacklist` (default: `403`).
+Configures how `beast-webserver` responds to clients blocked by `ip_blacklist` or `auto_blacklist` (default: `403`). Also serves as the default for `subnet_blacklist` unless `subnet_block_response` is set.
 
 ```text
 # Default: respond with 403 Forbidden
@@ -361,11 +382,21 @@ block_response close
 - `close`: Drops the TCP connection immediately in the accept handler before TLS handshakes, HTTP parsing, or connection-slot allocation, logs `status=close`, and increments the bad-hit counter.
 - `400`–`599`: Responds with the configured plain-text HTTP status code after reading request headers.
 - `finger [400-599]` (alias `ascii`): Responds with a self-contained `text/html; charset=utf-8` ASCII-art middle finger page using the optional HTTP status code (defaults to `403`).
-- Clients rejected solely by `ip_whitelist` (not in `ip_blacklist` or `auto_blacklist`) continue to receive `403 Forbidden`.
+- Clients rejected solely by `ip_whitelist` (not in `ip_blacklist`, `auto_blacklist`, or `subnet_blacklist`) continue to receive `403 Forbidden`.
+
+#### `subnet_block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
+
+Optional. Configures a separate response action for clients blocked by `subnet_blacklist`. Accepts the exact same values as `block_response` (`close`, `400`–`599`, or `finger [400-599]`). When omitted, subnet blocks use the configured `block_response`.
+
+```text
+# Example: serve an ASCII page for single-IP blocks, but drop TCP immediately for subnet blocks
+block_response finger 403
+subnet_block_response close
+```
 
 #### `ui_port [IP] PORT`
 
-Optional. Starts a lightweight HTTP status UI listener displaying webserver and system uptime, rolling 1-hour and 24-hour good (`1xx`–`3xx`) vs. bad (`4xx`/`5xx`) hit counts (excluding `ui_port` requests), and the live state of `ip_whitelist`, `ip_blacklist`, and `auto_blacklist`.
+Optional. Starts a lightweight HTTP status UI listener displaying webserver and system uptime, rolling 1-hour and 24-hour good (`1xx`–`3xx`) vs. bad (`4xx`/`5xx`) hit counts (excluding `ui_port` requests), and the live state of `ip_whitelist`, `ip_blacklist`, `auto_blacklist`, and `subnet_blacklist`.
 
 ```text
 # Listen on loopback (127.0.0.1:9090)
@@ -481,14 +512,17 @@ Example `blacklist.txt`:
 
 ### Evaluation Order and Reloading
 
-- **Static blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected with `403 Forbidden`.
-- **Static whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. If the client IP matches `ip_whitelist`, it is allowed and takes priority over `auto_blacklist` (whitelisted IPs are exempt from auto-blacklisting).
-- **Auto-blacklist third:** If `auto_blacklist` is configured, each non-whitelisted client IP is tracked with its count of routed `403`/`404` responses and timestamp of the most recent one:
-  - Entries whose last `403`/`404` is older than `AGE_SECONDS` age off automatically (and are pruned periodically).
-  - Once the count reaches `MAX_COUNT`, the client receives `403 Forbidden` for `BLOCK_SECONDS` (retries while blocked do not extend the block duration, and a notice is logged to `stderr`).
+- **Static blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected using `block_response` (default `403 Forbidden`).
+- **Static whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. If the client IP matches `ip_whitelist`, it is allowed and takes priority over both `auto_blacklist` and `subnet_blacklist` (whitelisted IPs are exempt from offense tracking and temporary blocks).
+- **Auto-blacklist third:** If `auto_blacklist` is configured, each non-whitelisted client IP is tracked with its count of routed `4xx`/`5xx` error responses and timestamp of the most recent one:
+  - Entries whose last offense is older than `AGE_SECONDS` age off automatically (and are pruned periodically).
+  - Once the count reaches `MAX_COUNT`, the client is blocked for `BLOCK_SECONDS` using `block_response` (retries while blocked do not extend the block duration, and a notice is logged).
   - After `BLOCK_SECONDS` elapses, the entry expires and normal access resumes.
-- **Startup vs. periodic reload:** Static list files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged to `stderr` and the previously loaded list remains active.
-- **Request handling:** IP filtering runs immediately after reading the HTTP request headers (before `100 Continue`, request body reads, static files, CGI, or reverse proxying). Blocked requests receive `403 Forbidden` and are logged with `status=403`.
+- **Subnet blacklist fourth:** If `subnet_blacklist` is configured, each non-whitelisted client IP's offenses also increment the counter for its masked subnet (`IPV4_PREFIX` for IPv4, `IPV6_PREFIX` for IPv6):
+  - Once the subnet's aggregated error count reaches `MAX_COUNT`, all non-whitelisted IPs in that subnet are blocked for `BLOCK_SECONDS` using `subnet_block_response` (or `block_response` if `subnet_block_response` is omitted).
+  - If `PERM_COUNT` is configured, reaching `PERM_COUNT` subnet blocks promotes the CIDR permanently into `ip_blacklist`.
+- **Startup vs. periodic reload:** Static list files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged and the previously loaded list remains active.
+- **Request handling:** When the matching block action is `close`, connections are closed immediately on TCP accept before TLS handshakes or HTTP parsing. Otherwise IP filtering runs immediately after reading the HTTP request headers (before `100 Continue`, request body reads, static files, CGI, or reverse proxying).
 
 ---
 
