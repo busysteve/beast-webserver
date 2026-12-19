@@ -39,6 +39,18 @@ struct SubnetBlacklistConfig {
     unsigned permanent_after = 0;
 };
 
+struct SubnetAutoDetectConfig {
+    bool enabled = false;
+    unsigned min_distinct_ips = 0;
+    std::chrono::seconds age{0};
+    std::chrono::seconds block_duration{0};
+    unsigned permanent_after = 0;
+    unsigned ipv4_min_prefix = 16;
+    unsigned ipv4_max_prefix = 28;
+    unsigned ipv6_min_prefix = 48;
+    unsigned ipv6_max_prefix = 120;
+};
+
 struct AutoBlacklistEntryState {
     std::string ip;
     unsigned count = 0;
@@ -68,6 +80,10 @@ struct IpFilterState {
 
     SubnetBlacklistConfig subnet_config;
     std::vector<AutoBlacklistEntryState> subnet_entries;
+
+    SubnetAutoDetectConfig subnet_auto_config;
+    std::size_t subnet_auto_tracked_ips = 0;
+    std::vector<AutoBlacklistEntryState> subnet_auto_entries;
 };
 
 class IpFilter {
@@ -96,11 +112,13 @@ public:
                    const std::filesystem::path& blacklist_path);
     void configure_auto_blacklist(const AutoBlacklistConfig& config);
     void configure_subnet_blacklist(const SubnetBlacklistConfig& config);
+    void configure_subnet_auto_detect(const SubnetAutoDetectConfig& config);
     void reload();
 
     bool enabled() const;
     bool auto_blacklist_enabled() const;
     bool subnet_blacklist_enabled() const;
+    bool subnet_auto_detect_enabled() const;
     bool is_whitelisted(const boost::asio::ip::address& address) const;
     IpDecision check(const boost::asio::ip::address& address);
     bool is_allowed(const boost::asio::ip::address& address);
@@ -118,7 +136,9 @@ private:
                                         unsigned times_blocked);
     void promote_subnet_to_permanent_blacklist(const boost::asio::ip::address& network,
                                                unsigned prefix,
-                                               unsigned times_blocked);
+                                               unsigned times_blocked,
+                                               const std::string& comment_tag = "subnet-blacklisted",
+                                               const std::string& log_prefix = "Subnet-blacklist");
 
     std::filesystem::path whitelist_path_;
     std::filesystem::path blacklist_path_;
@@ -135,9 +155,17 @@ private:
 
     AutoBlacklistConfig auto_config_;
     SubnetBlacklistConfig subnet_config_;
+    SubnetAutoDetectConfig subnet_auto_config_;
     mutable std::mutex auto_mutex_;
     std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> auto_blacklist_;
     std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> auto_block_counts_;
     std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> subnet_blacklist_;
     std::map<boost::asio::ip::address, std::pair<unsigned, Clock::time_point>> subnet_block_counts_;
+
+    // Subnet auto-detection state (guarded by auto_mutex_)
+    std::map<std::uint32_t, Clock::time_point> v4_offenders_;
+    std::map<std::array<unsigned char, 16>, Clock::time_point> v6_offenders_;
+    std::map<unsigned, std::map<std::uint32_t, std::pair<unsigned, Clock::time_point>>> v4_detected_subnets_;
+    std::map<unsigned, std::map<std::array<unsigned char, 16>, std::pair<unsigned, Clock::time_point>>> v6_detected_subnets_;
+    std::map<std::pair<boost::asio::ip::address, unsigned>, std::pair<unsigned, Clock::time_point>> subnet_auto_block_counts_;
 };

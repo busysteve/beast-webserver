@@ -58,7 +58,10 @@ class Server {
     }
 
     void schedule_auto_blacklist_prune() {
-        if (!ip_filter_.auto_blacklist_enabled() && !ip_filter_.subnet_blacklist_enabled()) return;
+        if (!ip_filter_.auto_blacklist_enabled() &&
+            !ip_filter_.subnet_blacklist_enabled() &&
+            !ip_filter_.subnet_auto_detect_enabled())
+            return;
         std::chrono::seconds interval = 60s;
         if (ip_filter_.auto_blacklist_enabled()) {
             interval = std::min(interval,
@@ -67,6 +70,10 @@ class Server {
         if (ip_filter_.subnet_blacklist_enabled()) {
             interval = std::min(interval,
                 std::min(config_.subnet_blacklist.age, config_.subnet_blacklist.block_duration));
+        }
+        if (ip_filter_.subnet_auto_detect_enabled()) {
+            interval = std::min(interval,
+                std::min(config_.subnet_auto_detect.age, config_.subnet_auto_detect.block_duration));
         }
         interval = std::clamp(interval, 1s, 60s);
         auto_blacklist_timer_.expires_after(interval);
@@ -171,6 +178,7 @@ public:
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);
         ip_filter_.configure_auto_blacklist(config_.auto_blacklist);
         ip_filter_.configure_subnet_blacklist(config_.subnet_blacklist);
+        ip_filter_.configure_subnet_auto_detect(config_.subnet_auto_detect);
         dos_guard_.configure(config_.dos);
         for (const auto& [endpoint, tls] : config.listeners) {
             auto listener = std::make_unique<tcp::acceptor>(accept_context_);

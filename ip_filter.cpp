@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -108,6 +109,205 @@ std::string format_subnet(
     const net::ip::address& network, unsigned v4_prefix, unsigned v6_prefix) {
     unsigned prefix = network.is_v4() ? v4_prefix : v6_prefix;
     return network.to_string() + "/" + std::to_string(prefix);
+}
+
+std::pair<std::uint32_t, std::uint32_t> v4_cidr_bounds(std::uint32_t ip, unsigned prefix) {
+    std::uint32_t mask = prefix == 0 ? 0u : (~std::uint32_t{0} << (32 - prefix));
+    std::uint32_t lo = ip & mask;
+    std::uint32_t hi = lo | ~mask;
+    return {lo, hi};
+}
+
+std::pair<std::array<unsigned char, 16>, std::array<unsigned char, 16>> v6_cidr_bounds(
+    const std::array<unsigned char, 16>& bytes, unsigned prefix) {
+    auto lo = bytes;
+    auto hi = bytes;
+    unsigned full_bytes = prefix / 8;
+    unsigned remaining_bits = prefix % 8;
+    for (unsigned i = full_bytes; i < 16; ++i) {
+        if (i == full_bytes && remaining_bits > 0) {
+            auto mask = static_cast<unsigned char>(0xFFu << (8 - remaining_bits));
+            lo[i] = static_cast<unsigned char>(bytes[i] & mask);
+            hi[i] = static_cast<unsigned char>(bytes[i] | static_cast<unsigned char>(~mask));
+        } else {
+            lo[i] = 0x00u;
+            hi[i] = 0xFFu;
+        }
+    }
+    return {lo, hi};
+}
+
+template<class Key, class Clock, class BoundsFn>
+std::optional<std::pair<Key, unsigned>> detect_offending_subnet(
+    std::map<Key, typename Clock::time_point>& offenders,
+    const Key& key,
+    typename Clock::time_point now,
+    unsigned min_distinct_ips,
+    std::chrono::seconds age,
+    unsigned min_prefix,
+    unsigned max_prefix,
+    std::size_t max_entries,
+    BoundsFn bounds_fn) {
+    auto it = offenders.find(key);
+    if (it == offenders.end()) {
+        if (offenders.size() >= max_entries) {
+            std::erase_if(offenders, [&](const auto& entry) {
+                return now - entry.second >= age;
+            });
+        }
+        if (offenders.size() >= max_entries) {
+            auto victim = std::min_element(
+                offenders.begin(), offenders.end(),
+                [](const auto& a, const auto& b) { return a.second < b.second; });
+            if (victim != offenders.end()) offenders.erase(victim);
+        }
+        it = offenders.emplace(key, now).first;
+    } else {
+        it->second = now;
+    }
+
+    auto left = it;
+    auto right = std::next(it);
+    unsigned count = 1;
+    for (unsigned p = max_prefix; ; --p) {
+        auto [lo, hi] = bounds_fn(key, p);
+        while (count < min_distinct_ips && left != offenders.begin()) {
+            auto prev = std::prev(left);
+            if (prev->first < lo) break;
+            if (now - prev->second >= age) {
+                offenders.erase(prev);
+                continue;
+            }
+            left = prev;
+            ++count;
+        }
+        while (count < min_distinct_ips && right != offenders.end()) {
+            if (right->first > hi) break;
+            if (now - right->second >= age) {
+                right = offenders.erase(right);
+                continue;
+            }
+            ++right;
+            ++count;
+        }
+        if (count >= min_distinct_ips) {
+            auto erase_lo = offenders.lower_bound(lo);
+            auto erase_hi = offenders.upper_bound(hi);
+            offenders.erase(erase_lo, erase_hi);
+            return std::make_pair(lo, p);
+        }
+        if (p == min_prefix) break;
+    }
+    return std::nullopt;
+}
+
+template<class Key, class Clock, class BoundsFn>
+bool check_detected_subnets(
+    std::map<unsigned, std::map<Key, std::pair<unsigned, typename Clock::time_point>>>& detected,
+    const Key& key,
+    typename Clock::time_point now,
+    std::chrono::seconds block_duration,
+    BoundsFn bounds_fn) {
+    for (auto pit = detected.begin(); pit != detected.end(); ) {
+        auto [net, hi] = bounds_fn(key, pit->first);
+        (void)hi;
+        auto it = pit->second.find(net);
+        if (it != pit->second.end()) {
+            if (now - it->second.second < block_duration)
+                return true;
+            pit->second.erase(it);
+        }
+        if (pit->second.empty()) {
+            pit = detected.erase(pit);
+        } else {
+            ++pit;
+        }
+    }
+    return false;
+}
+
+template<class Key, class Clock, class BoundsFn>
+void remove_narrower_detected_subnets(
+    std::map<unsigned, std::map<Key, std::pair<unsigned, typename Clock::time_point>>>& detected,
+    const Key& net,
+    unsigned prefix,
+    BoundsFn bounds_fn) {
+    auto [lo, hi] = bounds_fn(net, prefix);
+    for (auto pit = detected.upper_bound(prefix); pit != detected.end(); ) {
+        auto erase_lo = pit->second.lower_bound(lo);
+        auto erase_hi = pit->second.upper_bound(hi);
+        pit->second.erase(erase_lo, erase_hi);
+        if (pit->second.empty()) {
+            pit = detected.erase(pit);
+        } else {
+            ++pit;
+        }
+    }
+}
+
+template<class Key, class Clock, class BoundsFn>
+void insert_detected_subnet(
+    std::map<unsigned, std::map<Key, std::pair<unsigned, typename Clock::time_point>>>& detected,
+    const Key& net,
+    unsigned prefix,
+    unsigned count,
+    typename Clock::time_point now,
+    std::chrono::seconds block_duration,
+    std::size_t max_entries,
+    BoundsFn bounds_fn) {
+    remove_narrower_detected_subnets<Key, Clock>(detected, net, prefix, bounds_fn);
+
+    std::size_t total = 0;
+    for (const auto& [p, bucket] : detected) total += bucket.size();
+    if (total >= max_entries) {
+        total = 0;
+        for (auto pit = detected.begin(); pit != detected.end(); ) {
+            std::erase_if(pit->second, [&](const auto& entry) {
+                return now - entry.second.second >= block_duration;
+            });
+            if (pit->second.empty()) {
+                pit = detected.erase(pit);
+            } else {
+                total += pit->second.size();
+                ++pit;
+            }
+        }
+    }
+    if (total >= max_entries) {
+        auto victim_pit = detected.end();
+        typename std::map<Key, std::pair<unsigned, typename Clock::time_point>>::iterator victim_it;
+        for (auto pit = detected.begin(); pit != detected.end(); ++pit) {
+            for (auto it = pit->second.begin(); it != pit->second.end(); ++it) {
+                if (victim_pit == detected.end() || it->second.second < victim_it->second.second) {
+                    victim_pit = pit;
+                    victim_it = it;
+                }
+            }
+        }
+        if (victim_pit != detected.end()) {
+            victim_pit->second.erase(victim_it);
+            if (victim_pit->second.empty()) detected.erase(victim_pit);
+        }
+    }
+
+    detected[prefix][net] = std::make_pair(count, now);
+}
+
+template<class Key, class Clock>
+void prune_detected_subnets(
+    std::map<unsigned, std::map<Key, std::pair<unsigned, typename Clock::time_point>>>& detected,
+    typename Clock::time_point now,
+    std::chrono::seconds block_duration) {
+    for (auto pit = detected.begin(); pit != detected.end(); ) {
+        std::erase_if(pit->second, [&](const auto& entry) {
+            return now - entry.second.second >= block_duration;
+        });
+        if (pit->second.empty()) {
+            pit = detected.erase(pit);
+        } else {
+            ++pit;
+        }
+    }
 }
 
 struct OffenseUpdate {
@@ -364,6 +564,16 @@ void IpFilter::configure_subnet_blacklist(const SubnetBlacklistConfig& config) {
     subnet_block_counts_.clear();
 }
 
+void IpFilter::configure_subnet_auto_detect(const SubnetAutoDetectConfig& config) {
+    std::lock_guard lock(auto_mutex_);
+    subnet_auto_config_ = config;
+    v4_offenders_.clear();
+    v6_offenders_.clear();
+    v4_detected_subnets_.clear();
+    v6_detected_subnets_.clear();
+    subnet_auto_block_counts_.clear();
+}
+
 void IpFilter::promote_to_permanent_blacklist(const net::ip::address& normalized,
                                               unsigned times_blocked) {
     if (!blacklist_enabled_ || blacklist_path_.empty()) return;
@@ -404,7 +614,9 @@ void IpFilter::promote_to_permanent_blacklist(const net::ip::address& normalized
 
 void IpFilter::promote_subnet_to_permanent_blacklist(const net::ip::address& network,
                                                      unsigned prefix,
-                                                     unsigned times_blocked) {
+                                                     unsigned times_blocked,
+                                                     const std::string& comment_tag,
+                                                     const std::string& log_prefix) {
     if (!blacklist_enabled_ || blacklist_path_.empty()) return;
     const auto cidr_str = network.to_string() + "/" + std::to_string(prefix);
     std::lock_guard file_lock(blacklist_file_mutex_);
@@ -428,12 +640,12 @@ void IpFilter::promote_subnet_to_permanent_blacklist(const net::ip::address& net
     if (already_present) return;
 
     try {
-        append_blacklist_entry(blacklist_path_, cidr_str, "subnet-blacklisted", times_blocked);
-        log_line("Subnet-blacklist: permanently blacklisted " + cidr_str +
+        append_blacklist_entry(blacklist_path_, cidr_str, comment_tag, times_blocked);
+        log_line(log_prefix + ": permanently blacklisted " + cidr_str +
                  " in " + blacklist_path_.string() + " after " + std::to_string(times_blocked) +
                  (times_blocked == 1 ? " subnet-block" : " subnet-blocks"));
     } catch (const std::exception& error) {
-        log_line("Subnet-blacklist: failed to persist " + cidr_str +
+        log_line(log_prefix + ": failed to persist " + cidr_str +
                  " (" + error.what() + "); blocked in memory");
     }
 }
@@ -486,6 +698,10 @@ bool IpFilter::subnet_blacklist_enabled() const {
     return subnet_config_.enabled;
 }
 
+bool IpFilter::subnet_auto_detect_enabled() const {
+    return subnet_auto_config_.enabled;
+}
+
 bool IpFilter::is_whitelisted(const net::ip::address& address) const {
     if (!whitelist_enabled_) return false;
     auto normalized = normalize_address(address);
@@ -495,7 +711,7 @@ bool IpFilter::is_whitelisted(const net::ip::address& address) const {
 
 IpDecision IpFilter::check(const net::ip::address& address) {
     if (!whitelist_enabled_ && !blacklist_enabled_ &&
-        !auto_config_.enabled && !subnet_config_.enabled)
+        !auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled)
         return IpDecision::allow;
     auto normalized = normalize_address(address);
     if (whitelist_enabled_ || blacklist_enabled_) {
@@ -505,7 +721,8 @@ IpDecision IpFilter::check(const net::ip::address& address) {
         if (whitelist_enabled_)
             return whitelist_.contains(normalized) ? IpDecision::allow : IpDecision::not_whitelisted;
     }
-    if (!auto_config_.enabled && !subnet_config_.enabled) return IpDecision::allow;
+    if (!auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled)
+        return IpDecision::allow;
 
     auto now = Clock::now();
     std::lock_guard lock(auto_mutex_);
@@ -537,6 +754,19 @@ IpDecision IpFilter::check(const net::ip::address& address) {
             }
         }
     }
+    if (subnet_auto_config_.enabled) {
+        if (normalized.is_v4()) {
+            if (check_detected_subnets<std::uint32_t, Clock>(
+                    v4_detected_subnets_, normalized.to_v4().to_uint(), now,
+                    subnet_auto_config_.block_duration, v4_cidr_bounds))
+                return IpDecision::subnet_blacklisted;
+        } else {
+            if (check_detected_subnets<std::array<unsigned char, 16>, Clock>(
+                    v6_detected_subnets_, normalized.to_v6().to_bytes(), now,
+                    subnet_auto_config_.block_duration, v6_cidr_bounds))
+                return IpDecision::subnet_blacklisted;
+        }
+    }
     return IpDecision::allow;
 }
 
@@ -545,7 +775,7 @@ bool IpFilter::is_allowed(const net::ip::address& address) {
 }
 
 void IpFilter::record_offense(const net::ip::address& address) {
-    if (!auto_config_.enabled && !subnet_config_.enabled) return;
+    if (!auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled) return;
     auto normalized = normalize_address(address);
     if (whitelist_enabled_) {
         std::shared_lock lock(mutex_);
@@ -555,8 +785,11 @@ void IpFilter::record_offense(const net::ip::address& address) {
     auto now = Clock::now();
     OffenseUpdate ip_update;
     OffenseUpdate subnet_update;
+    OffenseUpdate auto_detect_update;
     net::ip::address subnet_key;
     unsigned subnet_prefix = 0;
+    net::ip::address auto_detect_net;
+    unsigned auto_detect_prefix = 0;
 
     {
         std::lock_guard lock(auto_mutex_);
@@ -576,6 +809,80 @@ void IpFilter::record_offense(const net::ip::address& address) {
                 subnet_config_.max_count, subnet_config_.age, subnet_config_.block_duration,
                 subnet_config_.permanent_after, blacklist_enabled_, max_auto_blacklist_entries);
         }
+        if (subnet_auto_config_.enabled) {
+            bool detected = false;
+            if (normalized.is_v4()) {
+                if (auto match = detect_offending_subnet<std::uint32_t, Clock>(
+                        v4_offenders_, normalized.to_v4().to_uint(), now,
+                        subnet_auto_config_.min_distinct_ips, subnet_auto_config_.age,
+                        subnet_auto_config_.ipv4_min_prefix, subnet_auto_config_.ipv4_max_prefix,
+                        max_auto_blacklist_entries, v4_cidr_bounds)) {
+                    auto_detect_net = net::ip::address_v4(match->first);
+                    auto_detect_prefix = match->second;
+                    detected = true;
+                }
+            } else {
+                if (auto match = detect_offending_subnet<std::array<unsigned char, 16>, Clock>(
+                        v6_offenders_, normalized.to_v6().to_bytes(), now,
+                        subnet_auto_config_.min_distinct_ips, subnet_auto_config_.age,
+                        subnet_auto_config_.ipv6_min_prefix, subnet_auto_config_.ipv6_max_prefix,
+                        max_auto_blacklist_entries, v6_cidr_bounds)) {
+                    auto_detect_net = net::ip::address_v6(match->first);
+                    auto_detect_prefix = match->second;
+                    detected = true;
+                }
+            }
+            if (detected) {
+                auto_detect_update.newly_blocked = true;
+                auto bc_key = std::make_pair(auto_detect_net, auto_detect_prefix);
+                auto bc_it = subnet_auto_block_counts_.find(bc_key);
+                if (bc_it == subnet_auto_block_counts_.end()) {
+                    if (subnet_auto_block_counts_.size() >= max_auto_blacklist_entries) {
+                        auto victim = std::min_element(
+                            subnet_auto_block_counts_.begin(), subnet_auto_block_counts_.end(),
+                            [](const auto& a, const auto& b) {
+                                return a.second.second < b.second.second;
+                            });
+                        if (victim != subnet_auto_block_counts_.end())
+                            subnet_auto_block_counts_.erase(victim);
+                    }
+                    auto_detect_update.times_blocked = 1;
+                    subnet_auto_block_counts_.emplace(bc_key, std::make_pair(1u, now));
+                } else {
+                    ++bc_it->second.first;
+                    bc_it->second.second = now;
+                    auto_detect_update.times_blocked = bc_it->second.first;
+                }
+                if (subnet_auto_config_.permanent_after > 0 && blacklist_enabled_ &&
+                    auto_detect_update.times_blocked >= subnet_auto_config_.permanent_after) {
+                    auto_detect_update.promote_permanent = true;
+                    subnet_auto_block_counts_.erase(bc_key);
+                    if (auto_detect_net.is_v4()) {
+                        remove_narrower_detected_subnets<std::uint32_t, Clock>(
+                            v4_detected_subnets_, auto_detect_net.to_v4().to_uint(),
+                            auto_detect_prefix, v4_cidr_bounds);
+                    } else {
+                        remove_narrower_detected_subnets<std::array<unsigned char, 16>, Clock>(
+                            v6_detected_subnets_, auto_detect_net.to_v6().to_bytes(),
+                            auto_detect_prefix, v6_cidr_bounds);
+                    }
+                } else {
+                    if (auto_detect_net.is_v4()) {
+                        insert_detected_subnet<std::uint32_t, Clock>(
+                            v4_detected_subnets_, auto_detect_net.to_v4().to_uint(),
+                            auto_detect_prefix, subnet_auto_config_.min_distinct_ips, now,
+                            subnet_auto_config_.block_duration, max_auto_blacklist_entries,
+                            v4_cidr_bounds);
+                    } else {
+                        insert_detected_subnet<std::array<unsigned char, 16>, Clock>(
+                            v6_detected_subnets_, auto_detect_net.to_v6().to_bytes(),
+                            auto_detect_prefix, subnet_auto_config_.min_distinct_ips, now,
+                            subnet_auto_config_.block_duration, max_auto_blacklist_entries,
+                            v6_cidr_bounds);
+                    }
+                }
+            }
+        }
     }
 
     if (ip_update.promote_permanent) {
@@ -594,10 +901,21 @@ void IpFilter::record_offense(const net::ip::address& address) {
                  " for " + std::to_string(subnet_config_.block_duration.count()) +
                  "s after " + std::to_string(subnet_config_.max_count) + " error responses");
     }
+
+    if (auto_detect_update.promote_permanent) {
+        promote_subnet_to_permanent_blacklist(
+            auto_detect_net, auto_detect_prefix, auto_detect_update.times_blocked,
+            "subnet-auto-detected", "Subnet-auto-detect");
+    } else if (auto_detect_update.newly_blocked) {
+        log_line("Subnet-auto-detect: blocking " + auto_detect_net.to_string() + "/" +
+                 std::to_string(auto_detect_prefix) + " for " +
+                 std::to_string(subnet_auto_config_.block_duration.count()) + "s (" +
+                 std::to_string(subnet_auto_config_.min_distinct_ips) + " distinct offending IPs)");
+    }
 }
 
 void IpFilter::prune_auto_blacklist() {
-    if (!auto_config_.enabled && !subnet_config_.enabled) return;
+    if (!auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled) return;
     auto now = Clock::now();
     std::lock_guard lock(auto_mutex_);
     if (auto_config_.enabled) {
@@ -615,6 +933,18 @@ void IpFilter::prune_auto_blacklist() {
                 ? (now - last_time >= subnet_config_.block_duration)
                 : (now - last_time >= subnet_config_.age);
         });
+    }
+    if (subnet_auto_config_.enabled) {
+        std::erase_if(v4_offenders_, [&](const auto& entry) {
+            return now - entry.second >= subnet_auto_config_.age;
+        });
+        std::erase_if(v6_offenders_, [&](const auto& entry) {
+            return now - entry.second >= subnet_auto_config_.age;
+        });
+        prune_detected_subnets<std::uint32_t, Clock>(
+            v4_detected_subnets_, now, subnet_auto_config_.block_duration);
+        prune_detected_subnets<std::array<unsigned char, 16>, Clock>(
+            v6_detected_subnets_, now, subnet_auto_config_.block_duration);
     }
 }
 
@@ -640,6 +970,7 @@ IpFilterState IpFilter::snapshot(std::chrono::seconds reload_interval) const {
         std::lock_guard lock(auto_mutex_);
         state.auto_config = auto_config_;
         state.subnet_config = subnet_config_;
+        state.subnet_auto_config = subnet_auto_config_;
         if (auto_config_.enabled) {
             for (const auto& [ip, record] : auto_blacklist_) {
                 const auto& [count, last_time] = record;
@@ -684,6 +1015,45 @@ IpFilterState IpFilter::snapshot(std::chrono::seconds reload_interval) const {
                 });
             }
         }
+        if (subnet_auto_config_.enabled) {
+            for (const auto& [ip, ts] : v4_offenders_) {
+                (void)ip;
+                if (now - ts < subnet_auto_config_.age) ++state.subnet_auto_tracked_ips;
+            }
+            for (const auto& [ip, ts] : v6_offenders_) {
+                (void)ip;
+                if (now - ts < subnet_auto_config_.age) ++state.subnet_auto_tracked_ips;
+            }
+            auto collect_detected = [&](const auto& detected_map, auto make_addr) {
+                for (const auto& [prefix, bucket] : detected_map) {
+                    for (const auto& [net_key, record] : bucket) {
+                        const auto& [count, blocked_at] = record;
+                        auto elapsed = now - blocked_at;
+                        if (elapsed >= subnet_auto_config_.block_duration) continue;
+                        auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+                        auto remaining_s = std::chrono::duration_cast<std::chrono::seconds>(
+                            subnet_auto_config_.block_duration - elapsed).count();
+                        net::ip::address addr = make_addr(net_key);
+                        unsigned block_count = 0;
+                        if (auto bc = subnet_auto_block_counts_.find({addr, prefix});
+                            bc != subnet_auto_block_counts_.end())
+                            block_count = bc->second.first;
+                        state.subnet_auto_entries.push_back({
+                            addr.to_string() + "/" + std::to_string(prefix),
+                            count,
+                            block_count,
+                            true,
+                            elapsed_s < 0 ? 0 : elapsed_s,
+                            remaining_s < 0 ? 0 : remaining_s
+                        });
+                    }
+                }
+            };
+            collect_detected(v4_detected_subnets_, [](std::uint32_t v) { return net::ip::address_v4(v); });
+            collect_detected(v6_detected_subnets_, [](const std::array<unsigned char, 16>& b) {
+                return net::ip::address_v6(b);
+            });
+        }
     }
     auto entry_cmp = [](const AutoBlacklistEntryState& a, const AutoBlacklistEntryState& b) {
         if (a.blocked != b.blocked) return a.blocked > b.blocked;
@@ -694,5 +1064,6 @@ IpFilterState IpFilter::snapshot(std::chrono::seconds reload_interval) const {
     };
     std::sort(state.auto_entries.begin(), state.auto_entries.end(), entry_cmp);
     std::sort(state.subnet_entries.begin(), state.subnet_entries.end(), entry_cmp);
+    std::sort(state.subnet_auto_entries.begin(), state.subnet_auto_entries.end(), entry_cmp);
     return state;
 }

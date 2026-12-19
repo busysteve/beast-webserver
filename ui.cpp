@@ -176,6 +176,20 @@ std::string render_json(const IpFilterState& state, const MetricsSnapshot& metri
         << "\"permanent_after\":" << state.subnet_config.permanent_after << ","
         << "\"entries\":";
     write_json_offense_entries(out, state.subnet_entries);
+    out << "},"
+        << "\"subnet_auto_detect\":{"
+        << "\"enabled\":" << (state.subnet_auto_config.enabled ? "true" : "false") << ","
+        << "\"min_distinct_ips\":" << state.subnet_auto_config.min_distinct_ips << ","
+        << "\"age_seconds\":" << state.subnet_auto_config.age.count() << ","
+        << "\"block_seconds\":" << state.subnet_auto_config.block_duration.count() << ","
+        << "\"permanent_after\":" << state.subnet_auto_config.permanent_after << ","
+        << "\"ipv4_min_prefix\":" << state.subnet_auto_config.ipv4_min_prefix << ","
+        << "\"ipv4_max_prefix\":" << state.subnet_auto_config.ipv4_max_prefix << ","
+        << "\"ipv6_min_prefix\":" << state.subnet_auto_config.ipv6_min_prefix << ","
+        << "\"ipv6_max_prefix\":" << state.subnet_auto_config.ipv6_max_prefix << ","
+        << "\"tracked_offending_ips\":" << state.subnet_auto_tracked_ips << ","
+        << "\"entries\":";
+    write_json_offense_entries(out, state.subnet_auto_entries);
     out << "}}\n";
     return out.str();
 }
@@ -228,6 +242,7 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
         if (entry.blocked) ++subnet_blocked;
         else ++subnet_tracking;
     }
+    std::size_t subnet_auto_blocked = state.subnet_auto_entries.size();
 
     std::ostringstream out;
     out << "<!doctype html>\n<html lang=\"en\">\n<head>\n"
@@ -318,11 +333,19 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
         << "<div class=\"stat\"><div class=\"label\">Auto-Tracking</div><div class=\"value\">"
         << (state.auto_config.enabled ? std::to_string(auto_tracking) : "Off") << "</div></div>"
         << "<div class=\"stat\"><div class=\"label\">Subnet-Blocked</div><div class=\"value\">"
-        << (state.subnet_config.enabled ? std::to_string(subnet_blocked) : "Off")
+        << ((state.subnet_config.enabled || state.subnet_auto_config.enabled)
+                ? std::to_string(subnet_blocked + subnet_auto_blocked)
+                : "Off")
         << "</div>"
-        << (state.subnet_config.enabled
-                ? ("<div class=\"detail\">Tracking: " + std::to_string(subnet_tracking) + "</div>")
-                : "")
+        << (state.subnet_config.enabled && state.subnet_auto_config.enabled
+                ? ("<div class=\"detail\">Tracking: " + std::to_string(subnet_tracking) +
+                   " subnets, " + std::to_string(state.subnet_auto_tracked_ips) + " IPs</div>")
+                : state.subnet_config.enabled
+                    ? ("<div class=\"detail\">Tracking: " + std::to_string(subnet_tracking) + "</div>")
+                    : state.subnet_auto_config.enabled
+                        ? ("<div class=\"detail\">Watching: " +
+                           std::to_string(state.subnet_auto_tracked_ips) + " offending IPs</div>")
+                        : "")
         << "</div>"
         << "</div>\n";
 
@@ -408,6 +431,52 @@ std::string render_html(const IpFilterState& state, const MetricsSnapshot& metri
                     << "<td>" << escape_html(format_duration(entry.seconds_since_last)) << " ago</td>"
                     << "<td>" << (entry.blocked ? "Unblocks in " : "Ages off in ")
                     << escape_html(format_duration(entry.seconds_remaining)) << "</td></tr>";
+            }
+            out << "</tbody></table>";
+        }
+    }
+    out << "</section>\n";
+
+    // Subnet auto-detection card
+    out << "<section class=\"card\" style=\"margin-top:16px\">"
+        << "<div class=\"card-head\"><h2>Subnet Auto-Detection</h2>"
+        << "<span class=\"badge " << (state.subnet_auto_config.enabled ? "ok" : "muted") << "\">"
+        << (state.subnet_auto_config.enabled ? "ENABLED" : "DISABLED") << "</span></div>";
+    if (!state.subnet_auto_config.enabled) {
+        out << "<p class=\"empty\">Not configured.</p>";
+    } else {
+        out << "<dl class=\"meta\">"
+            << "<div><dt>Min distinct IPs</dt><dd>" << state.subnet_auto_config.min_distinct_ips << "</dd></div>"
+            << "<div><dt>IPv4 bounds</dt><dd>/" << state.subnet_auto_config.ipv4_min_prefix
+            << " &ndash; /" << state.subnet_auto_config.ipv4_max_prefix << "</dd></div>"
+            << "<div><dt>IPv6 bounds</dt><dd>/" << state.subnet_auto_config.ipv6_min_prefix
+            << " &ndash; /" << state.subnet_auto_config.ipv6_max_prefix << "</dd></div>"
+            << "<div><dt>Window</dt><dd>" << state.subnet_auto_config.age.count() << "s</dd></div>"
+            << "<div><dt>Block duration</dt><dd>" << state.subnet_auto_config.block_duration.count() << "s</dd></div>"
+            << "<div><dt>Tracked offending IPs</dt><dd>" << state.subnet_auto_tracked_ips << "</dd></div>"
+            << "<div><dt>Permanent ban</dt><dd>"
+            << (state.subnet_auto_config.permanent_after > 0
+                    ? ("After " + std::to_string(state.subnet_auto_config.permanent_after) +
+                       (state.subnet_auto_config.permanent_after == 1 ? " subnet-block" : " subnet-blocks"))
+                    : "Disabled")
+            << "</dd></div>"
+            << "</dl>";
+        if (state.subnet_auto_entries.empty()) {
+            out << "<p class=\"empty\">No active auto-detected subnets.</p>";
+        } else {
+            out << "<table><thead><tr>"
+                << "<th>Detected Subnet</th><th>Status</th><th>Cluster Size</th><th>Subnet-Blocks</th>"
+                << "<th>Detected</th><th>Expires</th></tr></thead><tbody>";
+            for (const auto& entry : state.subnet_auto_entries) {
+                out << "<tr><td><code>" << escape_html(entry.ip) << "</code></td>"
+                    << "<td><span class=\"badge bad\">BLOCKED</span></td>"
+                    << "<td>" << entry.count << " IPs</td>"
+                    << "<td>" << entry.block_count;
+                if (state.subnet_auto_config.permanent_after > 0)
+                    out << " / " << state.subnet_auto_config.permanent_after;
+                out << "</td>"
+                    << "<td>" << escape_html(format_duration(entry.seconds_since_last)) << " ago</td>"
+                    << "<td>Unblocks in " << escape_html(format_duration(entry.seconds_remaining)) << "</td></tr>";
             }
             out << "</tbody></table>";
         }

@@ -49,6 +49,7 @@ struct Config {
     std::chrono::seconds ip_list_interval{60};
     AutoBlacklistConfig auto_blacklist;
     SubnetBlacklistConfig subnet_blacklist;
+    SubnetAutoDetectConfig subnet_auto_detect;
     BlockAction block_action;
     std::optional<BlockAction> subnet_block_action;
     DosConfig dos;

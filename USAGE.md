@@ -360,6 +360,39 @@ subnet_blacklist 24 64 25 300 1800 2
 | `BLOCK_SECONDS` | Duration in seconds to block all non-whitelisted IPs in the subnet once `MAX_COUNT` is reached (`1`–`604800`). |
 | `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After a subnet is blocked `PERM_COUNT` times, its CIDR (e.g. `203.0.113.0/24` or `2001:db8::/64`) is immediately added to the in-memory blacklist and permanently appended to the `ip_blacklist` file with a UTC timestamp comment. |
 
+#### `subnet_auto_detect MIN_DISTINCT_IPS AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]`
+
+Optional. Automatically detects offending subnets by clustering distinct non-whitelisted IPs that trigger `4xx`/`5xx` error responses within `AGE_SECONDS` and blocking their **tightest covering CIDR** within safe prefix bounds (defaults: IPv4 `/16`–`/28`, IPv6 `/48`–`/120`). Because clustering counts unique IPs (minimum `2`), a single noisy client IP cannot trigger a subnet block.
+
+```text
+# Block the tightest covering subnet whenever 4 distinct IPs offend within 300s
+subnet_auto_detect 4 300 1800
+
+# Also permanently promote repeat auto-detected CIDRs into ip_blacklist after 2 blocks
+subnet_auto_detect 4 300 1800 2
+
+# Explicitly disable
+subnet_auto_detect -
+```
+
+| Field | Description |
+| --- | --- |
+| `MIN_DISTINCT_IPS` | Minimum distinct offending client IPs clustered in a candidate CIDR required to trigger a block (`2`–`10000`). |
+| `AGE_SECONDS` | Sliding window in seconds during which an offending IP stays active for clustering (`1`–`86400`). |
+| `BLOCK_SECONDS` | Duration in seconds to block the detected CIDR (`1`–`604800`). |
+| `PERM_COUNT` | Optional (`1`–`1000`, or `-` to disable). Requires `ip_blacklist` to be configured. After a detected CIDR is blocked `PERM_COUNT` times, it is immediately added to the in-memory blacklist and permanently appended to `ip_blacklist` with a `# subnet-auto-detected <UTC>` comment. |
+
+#### `subnet_auto_bounds IPV4_MIN IPV4_MAX IPV6_MIN IPV6_MAX`
+
+Optional. Customizes the allowed prefix-length range for `subnet_auto_detect` (default: `16 28 48 120`). Offending IPs that do not share at least `IPV4_MIN` / `IPV6_MIN` common prefix bits are never merged; tighter clusters are clamped to `IPV4_MAX` / `IPV6_MAX`.
+
+```text
+subnet_auto_bounds 16 28 48 120
+```
+
+- `IPV4_MIN`, `IPV4_MAX`: `8`–`31` with `IPV4_MIN <= IPV4_MAX`.
+- `IPV6_MIN`, `IPV6_MAX`: `16`–`127` with `IPV6_MIN <= IPV6_MAX`.
+
 #### `block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
 
 Configures how `beast-webserver` responds to clients blocked by `ip_blacklist` or `auto_blacklist` (default: `403`). Also serves as the default for `subnet_blacklist` unless `subnet_block_response` is set.
@@ -386,7 +419,7 @@ block_response close
 
 #### `subnet_block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
 
-Optional. Configures a separate response action for clients blocked by `subnet_blacklist`. Accepts the exact same values as `block_response` (`close`, `400`–`599`, or `finger [400-599]`). When omitted, subnet blocks use the configured `block_response`.
+Optional. Configures a separate response action for clients blocked by `subnet_blacklist` or `subnet_auto_detect`. Accepts the exact same values as `block_response` (`close`, `400`–`599`, or `finger [400-599]`). When omitted, subnet blocks use the configured `block_response`.
 
 ```text
 # Example: serve an ASCII page for single-IP blocks, but drop TCP immediately for subnet blocks
@@ -518,9 +551,9 @@ Example `blacklist.txt`:
   - Entries whose last offense is older than `AGE_SECONDS` age off automatically (and are pruned periodically).
   - Once the count reaches `MAX_COUNT`, the client is blocked for `BLOCK_SECONDS` using `block_response` (retries while blocked do not extend the block duration, and a notice is logged).
   - After `BLOCK_SECONDS` elapses, the entry expires and normal access resumes.
-- **Subnet blacklist fourth:** If `subnet_blacklist` is configured, each non-whitelisted client IP's offenses also increment the counter for its masked subnet (`IPV4_PREFIX` for IPv4, `IPV6_PREFIX` for IPv6):
-  - Once the subnet's aggregated error count reaches `MAX_COUNT`, all non-whitelisted IPs in that subnet are blocked for `BLOCK_SECONDS` using `subnet_block_response` (or `block_response` if `subnet_block_response` is omitted).
-  - If `PERM_COUNT` is configured, reaching `PERM_COUNT` subnet blocks promotes the CIDR permanently into `ip_blacklist`.
+- **Subnet blacklist / auto-detection fourth:** If `subnet_blacklist` is configured, each non-whitelisted client IP's offenses increment the counter for its fixed subnet (`IPV4_PREFIX` / `IPV6_PREFIX`). If `subnet_auto_detect` is configured, each non-whitelisted offending IP is also clustered against other recent offending IPs to automatically discover and block their tightest covering CIDR within `subnet_auto_bounds` once `MIN_DISTINCT_IPS` unique IPs offend within `AGE_SECONDS`:
+  - All non-whitelisted IPs in a blocked subnet receive `subnet_block_response` (or `block_response` if `subnet_block_response` is omitted) for `BLOCK_SECONDS`.
+  - If `PERM_COUNT` is configured, reaching `PERM_COUNT` blocks promotes the CIDR permanently into `ip_blacklist`.
 - **Startup vs. periodic reload:** Static list files are loaded and validated at startup (invalid paths or entries prevent startup with exit code `1`). At runtime, configured files are reloaded every `ip_list_interval` seconds (default `60`). If a reload encounters an I/O or parse error, a diagnostic is logged and the previously loaded list remains active.
 - **Request handling:** When the matching block action is `close`, connections are closed immediately on TCP accept before TLS handshakes or HTTP parsing. Otherwise IP filtering runs immediately after reading the HTTP request headers (before `100 Continue`, request body reads, static files, CGI, or reverse proxying).
 

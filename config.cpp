@@ -352,6 +352,55 @@ void load_config(Config& config, const fs::path& path) {
                     std::chrono::seconds(block_seconds),
                     permanent_after
                 };
+            } else if (directive == "subnet_auto_detect") {
+                std::string min_ips_str, age_str, block_str, perm_str;
+                constexpr const char* detect_msg =
+                    "Expected subnet_auto_detect MIN_DISTINCT_IPS (2-10000), AGE_SECONDS (1-86400), BLOCK_SECONDS (1-604800), and optional PERM_COUNT (1-1000)";
+                if (!(fields >> min_ips_str))
+                    throw std::runtime_error(detect_msg);
+                if (min_ips_str == "-") {
+                    config.subnet_auto_detect.enabled = false;
+                    config.subnet_auto_detect.min_distinct_ips = 0;
+                    config.subnet_auto_detect.age = std::chrono::seconds{0};
+                    config.subnet_auto_detect.block_duration = std::chrono::seconds{0};
+                    config.subnet_auto_detect.permanent_after = 0;
+                } else {
+                    if (!(fields >> age_str >> block_str))
+                        throw std::runtime_error(detect_msg);
+                    auto min_ips = static_cast<unsigned>(parse_uint_range(min_ips_str, 2, 10000, detect_msg));
+                    auto age_seconds = parse_uint_range(age_str, 1, 86400, detect_msg);
+                    auto block_seconds = parse_uint_range(block_str, 1, 604800, detect_msg);
+                    unsigned permanent_after = 0;
+                    if (fields >> perm_str) {
+                        if (perm_str != "-") {
+                            permanent_after = static_cast<unsigned>(
+                                parse_uint_range(perm_str, 1, 1000, detect_msg));
+                        }
+                    }
+                    config.subnet_auto_detect.enabled = true;
+                    config.subnet_auto_detect.min_distinct_ips = min_ips;
+                    config.subnet_auto_detect.age = std::chrono::seconds(age_seconds);
+                    config.subnet_auto_detect.block_duration = std::chrono::seconds(block_seconds);
+                    config.subnet_auto_detect.permanent_after = permanent_after;
+                }
+            } else if (directive == "subnet_auto_bounds") {
+                std::string v4_min_str, v4_max_str, v6_min_str, v6_max_str;
+                constexpr const char* bounds_msg =
+                    "Expected subnet_auto_bounds IPV4_MIN (8-31) IPV4_MAX (8-31) IPV6_MIN (16-127) IPV6_MAX (16-127)";
+                if (!(fields >> v4_min_str >> v4_max_str >> v6_min_str >> v6_max_str))
+                    throw std::runtime_error(bounds_msg);
+                auto v4_min = static_cast<unsigned>(parse_uint_range(v4_min_str, 8, 31, bounds_msg));
+                auto v4_max = static_cast<unsigned>(parse_uint_range(v4_max_str, 8, 31, bounds_msg));
+                auto v6_min = static_cast<unsigned>(parse_uint_range(v6_min_str, 16, 127, bounds_msg));
+                auto v6_max = static_cast<unsigned>(parse_uint_range(v6_max_str, 16, 127, bounds_msg));
+                if (v4_min > v4_max)
+                    throw std::runtime_error("subnet_auto_bounds IPV4_MIN must be <= IPV4_MAX");
+                if (v6_min > v6_max)
+                    throw std::runtime_error("subnet_auto_bounds IPV6_MIN must be <= IPV6_MAX");
+                config.subnet_auto_detect.ipv4_min_prefix = v4_min;
+                config.subnet_auto_detect.ipv4_max_prefix = v4_max;
+                config.subnet_auto_detect.ipv6_min_prefix = v6_min;
+                config.subnet_auto_detect.ipv6_max_prefix = v6_max;
             } else if (directive == "block_response") {
                 config.block_action = parse_block_action(fields, "block_response");
             } else if (directive == "subnet_block_response") {
@@ -444,4 +493,6 @@ void load_config(Config& config, const fs::path& path) {
         throw std::runtime_error("auto_blacklist permanent ban requires ip_blacklist to be configured");
     if (config.subnet_blacklist.permanent_after > 0 && config.ip_blacklist.empty())
         throw std::runtime_error("subnet_blacklist permanent ban requires ip_blacklist to be configured");
+    if (config.subnet_auto_detect.permanent_after > 0 && config.ip_blacklist.empty())
+        throw std::runtime_error("subnet_auto_detect permanent ban requires ip_blacklist to be configured");
 }

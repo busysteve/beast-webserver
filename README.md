@@ -233,14 +233,16 @@ auto_blacklist MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
 
 Entries track each client IP's error count and last offense timestamp. If `AGE_SECONDS` elapses since the last error before `MAX_COUNT` is reached, the entry ages off. Once `MAX_COUNT` is reached, the client is blocked for `BLOCK_SECONDS` using `block_response`. If optional `PERM_COUNT` is set (requires `ip_blacklist`), any IP auto-blocked `PERM_COUNT` times is permanently appended to the `ip_blacklist` file and blocked immediately in memory. Whitelisted IPs take priority and are exempt from auto-blacklisting.
 
-Optional subnet-level offense detection aggregates `4xx`/`5xx` errors across all non-whitelisted IPs within the same IPv4/IPv6 CIDR and supports its own blocking response rule:
+Optional subnet-level offense detection supports both fixed-prefix hit counting (`subnet_blacklist`) and automatic CIDR clustering across distinct offending IPs (`subnet_auto_detect`), with a separate blocking response rule (`subnet_block_response`):
 
 ```text
 subnet_blacklist IPV4_PREFIX IPV6_PREFIX MAX_COUNT AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
+subnet_auto_detect MIN_DISTINCT_IPS AGE_SECONDS BLOCK_SECONDS [PERM_COUNT]
+subnet_auto_bounds IPV4_MIN IPV4_MAX IPV6_MIN IPV6_MAX
 subnet_block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]
 ```
 
-For example, `subnet_blacklist 24 64 25 300 1800 2` tracks errors per `/24` (IPv4) and `/64` (IPv6) subnet, blocks the entire subnet for 1800s after 25 errors within 300s, and permanently appends the subnet CIDR to `ip_blacklist` after 2 subnet blocks. Use `subnet_block_response` to handle subnet blocks differently from per-IP `block_response` (for example, `block_response finger 403` for single IPs and `subnet_block_response close` for subnets); if omitted, `subnet_block_response` inherits `block_response`. Whitelisted IPs remain exempt from both subnet offense counting and subnet blocks.
+`subnet_blacklist 24 64 25 300 1800 2` tracks total errors per fixed `/24` (IPv4) or `/64` (IPv6) subnet. `subnet_auto_detect 4 300 1800 2` watches distinct offending IPs over the 300s window (so a single noisy IP cannot trigger it) and automatically blocks the tightest covering CIDR within the configured prefix bounds (defaults `/16`–`/28` for IPv4, `/48`–`/120` for IPv6, customizable with `subnet_auto_bounds`), optionally promoting repeat offending CIDRs permanently into `ip_blacklist`. Use `subnet_block_response` to handle subnet blocks differently from per-IP `block_response` (for example, `block_response finger 403` for single IPs and `subnet_block_response close` for subnets); if omitted, `subnet_block_response` inherits `block_response`. Whitelisted IPs remain exempt from subnet offense counting, clustering, and blocks.
 
 Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting to `127.0.0.1`) to expose a lightweight read-only status UI (`/` for HTML, `/api/state` for JSON) showing webserver and system uptime, rolling 1-hour and 24-hour good vs. bad hit counts (excluding `ui_port` requests), and the live whitelist, blacklist, auto-blacklist, and subnet-blacklist state. Set `ui_log off` to disable access logging for `ui_port` requests.
 
