@@ -254,13 +254,13 @@ Add an optional `ui_port [IP] PORT` directive (e.g. `ui_port 9090`, defaulting t
 
 ## Static files, POST uploads, and CGI
 
-Static files support GET and HEAD. A directory request serves its `index.html` when present. To accept raw `POST` file uploads directly on a static site without writing a CGI script, add an `upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]` directive (keep `DIRECTORY` outside `DOCUMENT_ROOT` and `CGI_ROOT`):
+Static files support GET and HEAD. A directory request serves its `index.html` when present. To accept `POST` file uploads (both raw bodies and browser `multipart/form-data` forms) directly on a static site without writing a CGI script, add an `upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]` directive (keep `DIRECTORY` outside `DOCUMENT_ROOT` and `CGI_ROOT`):
 
 ```text
 upload alpha.test /upload uploads 10M
 ```
 
-`POST /upload/report.txt` saves the body atomically to `uploads/report.txt` (returning `201 Created` JSON with `Location: /upload/report.txt`); `POST /upload` uses `X-Filename` if provided or generates a unique timestamped filename based on `Content-Type`.
+`POST /upload/report.txt` saves the uploaded file atomically to `uploads/report.txt` (returning `201 Created` JSON with `Location: /upload/report.txt`); `POST /upload` checks the `X-Filename` HTTP header, then (for `multipart/form-data`) an `X-Filename` form field or the file part's `Content-Disposition` filename, falling back to a unique timestamped filename based on `Content-Type`.
 
 A request for `/cgi-bin/NAME` runs an executable directly from that site's configured CGI directory and supports `GET`, `POST`, and other HTTP methods. Give scripts a shebang and executable permission. Keep CGI programs and other private files outside every document root. CGI programs run with the server account's permissions. Use trusted CGI programs and keep site directories and their parents under trusted ownership.
 

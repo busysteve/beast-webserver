@@ -251,8 +251,9 @@ Adds a built-in `POST` upload/storage endpoint on an existing `site` host that a
 
 Behavior:
 - Accepts `POST` only (other HTTP methods return `405 Method Not Allowed` with `Allow: POST`).
-- **Named upload (`POST /upload/report.txt`):** Saves the raw body to `DIRECTORY/report.txt`. Filenames must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` not starting with `.` (invalid names or nested paths return `400 Bad Request`).
-- **Auto-named or header-named upload (`POST /upload` or `POST /upload/`):** Uses a validated `X-Filename` header if provided, otherwise generates `upload-<UTC>-<seq>.<ext>` (inferring `.txt`, `.json`, `.html`, `.csv`, `.xml`, `.png`, `.jpg`, `.gif`, `.webp`, `.pdf`, `.form`, or `.bin` from `Content-Type`).
+- Supports both **raw `POST` bodies** and **`multipart/form-data` HTML form uploads** (extracting the file part's raw bytes without multipart headers).
+- **Named upload (`POST /upload/report.txt`):** Saves the uploaded file to `DIRECTORY/report.txt`. Filenames must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` not starting with `.` (invalid names or nested paths return `400 Bad Request`).
+- **Header-named, form-named, or auto-named upload (`POST /upload` or `POST /upload/`):** Checks (in order) a validated `X-Filename` HTTP header, a validated `X-Filename` multipart form field, a sanitized `Content-Disposition` `filename` from the uploaded file part, or generates `upload-<UTC>-<seq>.<ext>` (inferring `.txt`, `.json`, `.html`, `.csv`, `.xml`, `.png`, `.jpg`, `.gif`, `.webp`, `.pdf`, `.form`, or `.bin` from `Content-Type`).
 - Writes atomically via a temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`) and `rename()`, refusing to overwrite directories or symlinks (`409 Conflict`).
 - Responds with `201 Created`, `Location: <prefix>/<filename>`, and JSON `{"status":"created","filename":"<name>","bytes":<size>}`.
 

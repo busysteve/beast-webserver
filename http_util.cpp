@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -70,12 +71,236 @@ bool valid_upload_filename(std::string_view name) {
     return true;
 }
 
-std::string_view extension_for_content_type(std::string_view header_val) {
+std::string_view trim_ows(std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+    return v;
+}
+
+std::string_view trim_ascii_ws(std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\r' || v.front() == '\n'))
+        v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r' || v.back() == '\n'))
+        v.remove_suffix(1);
+    return v;
+}
+
+std::string media_type_of(std::string_view header_val) {
     auto semi = header_val.find(';');
-    auto media = header_val.substr(0, semi);
-    while (!media.empty() && (media.front() == ' ' || media.front() == '\t')) media.remove_prefix(1);
-    while (!media.empty() && (media.back() == ' ' || media.back() == '\t')) media.remove_suffix(1);
-    auto normalized = lower(media);
+    return lower(trim_ows(header_val.substr(0, semi)));
+}
+
+std::optional<std::string> extract_header_param(std::string_view header_val,
+                                                std::string_view wanted_lower) {
+    auto pos = header_val.find(';');
+    if (pos == header_val.npos) return std::nullopt;
+    ++pos;
+    while (pos < header_val.size()) {
+        while (pos < header_val.size() &&
+               (header_val[pos] == ' ' || header_val[pos] == '\t' || header_val[pos] == ';')) {
+            ++pos;
+        }
+        if (pos >= header_val.size()) break;
+
+        auto key_start = pos;
+        while (pos < header_val.size() && header_val[pos] != '=' && header_val[pos] != ';') {
+            ++pos;
+        }
+        auto key = lower(trim_ows(header_val.substr(key_start, pos - key_start)));
+        if (pos >= header_val.size() || header_val[pos] == ';') {
+            if (pos < header_val.size()) ++pos;
+            continue;
+        }
+        ++pos; // skip '='
+        while (pos < header_val.size() && (header_val[pos] == ' ' || header_val[pos] == '\t')) {
+            ++pos;
+        }
+
+        std::string value;
+        if (pos < header_val.size() && header_val[pos] == '"') {
+            ++pos;
+            bool closed = false;
+            while (pos < header_val.size()) {
+                char c = header_val[pos++];
+                if (c == '\\' && pos < header_val.size() &&
+                    (header_val[pos] == '"' || header_val[pos] == '\\')) {
+                    value += header_val[pos++];
+                } else if (c == '"') {
+                    closed = true;
+                    break;
+                } else {
+                    value += c;
+                }
+            }
+            if (!closed) return std::nullopt;
+            auto next_semi = header_val.find(';', pos);
+            pos = next_semi == header_val.npos ? header_val.size() : next_semi + 1;
+        } else {
+            auto val_start = pos;
+            auto next_semi = header_val.find(';', pos);
+            auto val_end = next_semi == header_val.npos ? header_val.size() : next_semi;
+            value.assign(trim_ows(header_val.substr(val_start, val_end - val_start)));
+            pos = next_semi == header_val.npos ? header_val.size() : next_semi + 1;
+        }
+
+        if (key == wanted_lower) return value;
+    }
+    return std::nullopt;
+}
+
+std::string sanitize_multipart_filename(std::string_view raw) {
+    auto slash = raw.find_last_of("/\\");
+    if (slash != raw.npos) raw.remove_prefix(slash + 1);
+
+    std::string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        clean += ok ? static_cast<char>(c) : '_';
+    }
+    std::size_t first_non_dot = clean.find_first_not_of('.');
+    if (first_non_dot == std::string::npos) return {};
+    if (first_non_dot > 0) clean.erase(0, first_non_dot);
+
+    if (clean.size() > 255) {
+        auto dot = clean.rfind('.');
+        if (dot != std::string::npos && dot > 0 && clean.size() - dot <= 20) {
+            auto ext = clean.substr(dot);
+            clean = clean.substr(0, 255 - ext.size()) + ext;
+        } else {
+            clean.resize(255);
+        }
+    }
+    return valid_upload_filename(clean) ? clean : std::string{};
+}
+
+struct MultipartUpload {
+    std::string_view data;
+    std::string content_type;
+    std::string disposition_filename;
+    std::string x_filename_field;
+    bool has_x_filename_field = false;
+};
+
+std::optional<MultipartUpload> parse_multipart_upload(std::string_view content_type_header,
+                                                      std::string_view body) {
+    auto boundary_opt = extract_header_param(content_type_header, "boundary");
+    if (!boundary_opt || boundary_opt->empty() || boundary_opt->size() > 200)
+        return std::nullopt;
+    for (unsigned char c : *boundary_opt) {
+        if (c < 32 || c == 127) return std::nullopt;
+    }
+
+    const std::string delim = "--" + *boundary_opt;
+    const std::string crlf_delim = "\r\n" + delim;
+
+    std::size_t pos = 0;
+    if (body.starts_with(delim)) {
+        pos = delim.size();
+    } else {
+        auto found = body.find(crlf_delim);
+        if (found == body.npos) return std::nullopt;
+        pos = found + crlf_delim.size();
+    }
+
+    MultipartUpload result;
+    bool found_file_part = false;
+    bool found_fallback_file = false;
+    std::string_view fallback_data;
+    std::string fallback_content_type;
+
+    constexpr std::size_t max_parts = 64;
+    bool closed = false;
+    for (std::size_t part_count = 0; part_count < max_parts; ++part_count) {
+        if (body.substr(pos).starts_with("--")) {
+            closed = true;
+            break;
+        }
+        while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) ++pos;
+        if (!body.substr(pos).starts_with("\r\n")) return std::nullopt;
+        pos += 2;
+
+        std::string_view headers_block;
+        std::size_t part_start = 0;
+        if (body.substr(pos).starts_with("\r\n")) {
+            part_start = pos + 2;
+        } else {
+            auto hdr_end = body.find("\r\n\r\n", pos);
+            if (hdr_end == body.npos) return std::nullopt;
+            headers_block = body.substr(pos, hdr_end - pos);
+            part_start = hdr_end + 4;
+        }
+
+        auto next_delim = body.find(crlf_delim, part_start);
+        if (next_delim == body.npos) return std::nullopt;
+        auto part_body = body.substr(part_start, next_delim - part_start);
+        pos = next_delim + crlf_delim.size();
+
+        std::optional<std::string> part_name;
+        std::optional<std::string> part_filename;
+        std::string part_content_type;
+        bool is_form_data = false;
+
+        std::size_t hpos = 0;
+        while (hpos < headers_block.size()) {
+            auto line_end = headers_block.find("\r\n", hpos);
+            auto line = headers_block.substr(
+                hpos, line_end == headers_block.npos ? headers_block.npos : line_end - hpos);
+            hpos = line_end == headers_block.npos ? headers_block.size() : line_end + 2;
+
+            auto colon = line.find(':');
+            if (colon == line.npos) continue;
+            auto hname = lower(trim_ows(line.substr(0, colon)));
+            auto hval = trim_ows(line.substr(colon + 1));
+
+            if (hname == "content-disposition") {
+                auto disp_type = lower(trim_ows(hval.substr(0, hval.find(';'))));
+                if (disp_type == "form-data") {
+                    is_form_data = true;
+                    part_name = extract_header_param(hval, "name");
+                    part_filename = extract_header_param(hval, "filename");
+                }
+            } else if (hname == "content-type") {
+                part_content_type.assign(hval);
+            }
+        }
+
+        if (!is_form_data) continue;
+
+        if (part_name && lower(*part_name) == "x-filename" && !part_filename) {
+            auto trimmed = trim_ascii_ws(part_body);
+            if (!trimmed.empty()) {
+                result.x_filename_field.assign(trimmed);
+                result.has_x_filename_field = true;
+            }
+        } else if (part_filename) {
+            if (!found_file_part) {
+                result.data = part_body;
+                result.content_type = std::move(part_content_type);
+                result.disposition_filename = std::move(*part_filename);
+                found_file_part = true;
+            }
+        } else if (part_name && lower(*part_name) == "file") {
+            if (!found_fallback_file) {
+                fallback_data = part_body;
+                fallback_content_type = std::move(part_content_type);
+                found_fallback_file = true;
+            }
+        }
+    }
+
+    if (!closed) return std::nullopt;
+    if (!found_file_part) {
+        if (!found_fallback_file) return std::nullopt;
+        result.data = fallback_data;
+        result.content_type = std::move(fallback_content_type);
+    }
+    return result;
+}
+
+std::string_view extension_for_content_type(std::string_view header_val) {
+    auto normalized = media_type_of(header_val);
     if (normalized == "text/plain") return ".txt";
     if (normalized == "application/json") return ".json";
     if (normalized == "text/html") return ".html";
@@ -312,15 +537,36 @@ TextResponse handle_upload_request(const UploadRoute& upload, std::string_view s
         return response;
     }
 
+    std::optional<MultipartUpload> multipart;
+    std::string_view payload = request.body();
+    if (media_type_of(request[http::field::content_type]) == "multipart/form-data") {
+        multipart = parse_multipart_upload(request[http::field::content_type], request.body());
+        if (!multipart)
+            return error_response(http::status::bad_request, request.version());
+        payload = multipart->data;
+    }
+
     std::string filename;
     if (suffix.empty() || suffix == "/") {
         if (request.count("X-Filename") > 0) {
+            if (request.count("X-Filename") != 1)
+                return error_response(http::status::bad_request, request.version());
             auto header_name = std::string_view(request["X-Filename"]);
             if (!valid_upload_filename(header_name))
                 return error_response(http::status::bad_request, request.version());
             filename.assign(header_name);
+        } else if (multipart && multipart->has_x_filename_field) {
+            if (!valid_upload_filename(multipart->x_filename_field))
+                return error_response(http::status::bad_request, request.version());
+            filename = multipart->x_filename_field;
+        } else if (multipart && !multipart->disposition_filename.empty()) {
+            filename = sanitize_multipart_filename(multipart->disposition_filename);
+            if (filename.empty())
+                filename = generate_upload_filename(multipart->content_type);
         } else {
-            filename = generate_upload_filename(request[http::field::content_type]);
+            auto ct = multipart ? std::string_view(multipart->content_type)
+                                : std::string_view(request[http::field::content_type]);
+            filename = generate_upload_filename(ct);
         }
     } else {
         auto decoded = decode_path(suffix);
@@ -346,11 +592,10 @@ TextResponse handle_upload_request(const UploadRoute& upload, std::string_view s
     if (fd < 0)
         return error_response(http::status::internal_server_error, request.version());
 
-    const auto& body = request.body();
     std::size_t written = 0;
     bool write_ok = true;
-    while (written < body.size()) {
-        auto n = write(fd, body.data() + written, body.size() - written);
+    while (written < payload.size()) {
+        auto n = write(fd, payload.data() + written, payload.size() - written);
         if (n < 0) {
             if (errno == EINTR) continue;
             write_ok = false;
@@ -370,7 +615,7 @@ TextResponse handle_upload_request(const UploadRoute& upload, std::string_view s
     std::string location = (upload.prefix == "/" ? std::string{} : upload.prefix) + "/" + filename;
     response.set(http::field::location, location);
     response.body() = "{\"status\":\"created\",\"filename\":\"" + filename +
-                      "\",\"bytes\":" + std::to_string(body.size()) + "}\n";
+                      "\",\"bytes\":" + std::to_string(payload.size()) + "}\n";
     response.prepare_payload();
     return response;
 }

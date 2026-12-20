@@ -622,7 +622,7 @@ File extensions are matched case-insensitively:
 `beast-webserver` supports `POST` (with fixed `Content-Length`, `Transfer-Encoding: chunked`, and `Expect: 100-continue`) across three handlers:
 
 1. **CGI scripts (`/cgi-bin/<name>`):** Passes the exact raw POST body (form data, JSON, `multipart/form-data`, or binary) on `stdin` alongside `REQUEST_METHOD=POST`, `CONTENT_LENGTH`, `CONTENT_TYPE`, and forwarded `HTTP_*` headers.
-2. **Built-in upload endpoints (`upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]`):** Atomically saves raw `POST` bodies into `DIRECTORY` and responds with `201 Created` JSON.
+2. **Built-in upload endpoints (`upload HOST URI_PREFIX DIRECTORY [MAX_SIZE]`):** Atomically saves uploaded files (raw `POST` bodies or `multipart/form-data` HTML form uploads) into `DIRECTORY` and responds with `201 Created` JSON.
 3. **Reverse proxy (`proxy` and `route`):** Forwards `POST` requests, headers, and bodies verbatim to upstream HTTP/HTTPS backends.
 
 Plain static file paths (not matched by `route`, `/cgi-bin/`, or `upload`) reject `POST` with `405 Method Not Allowed` (`Allow: GET, HEAD`).
@@ -643,6 +643,13 @@ curl -H 'Host: alpha.test' -H 'Content-Type: application/json' \
 # 3. Header-named upload (saved as uploads/photo.png)
 curl -H 'Host: alpha.test' -H 'X-Filename: photo.png' \
   --data-binary @photo.png http://127.0.0.1:8080/upload
+
+# 4. Multipart form upload (saved as uploads/photo.png, or X-Filename form field if supplied)
+curl -H 'Host: alpha.test' -F file=@photo.png \
+  http://127.0.0.1:8080/upload
+
+curl -H 'Host: alpha.test' -F file=@photo.png -F X-Filename=custom.png \
+  http://127.0.0.1:8080/upload
 ```
 
 Response (`201 Created`):
@@ -651,7 +658,8 @@ Response (`201 Created`):
 {"status":"created","filename":"report.txt","bytes":1024}
 ```
 
-- Filenames must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` and must not start with `.` (invalid names or nested paths return `400 Bad Request`).
+- For `multipart/form-data` uploads, the file part's raw bytes are extracted (without multipart boundary headers). Filename precedence is: URL suffix → `X-Filename` HTTP header → `X-Filename` form field → sanitized `Content-Disposition` `filename` → auto-generated name.
+- Explicit filenames (URL suffix, `X-Filename` header, or `X-Filename` form field) must be a single segment of `1`–`255` characters from `[A-Za-z0-9._-]` and must not start with `.` (invalid names or nested paths return `400 Bad Request`).
 - Files are written atomically via temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0640`) and `rename()`; symlinks and directories at the destination return `409 Conflict`.
 - Non-`POST` methods to an `upload` prefix return `405 Method Not Allowed` with `Allow: POST`.
 - Always place `DIRECTORY` outside `DOCUMENT_ROOT` and `CGI_ROOT`.
