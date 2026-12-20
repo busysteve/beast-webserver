@@ -35,6 +35,8 @@ curl -H 'Host: alpha.test' http://127.0.0.1:8080/
 curl -H 'Host: beta.test' http://127.0.0.1:8080/
 curl -H 'Host: alpha.test' --data 'hello CGI' \
   'http://127.0.0.1:8080/cgi-bin/echo.sh?name=example'
+curl -H 'Host: alpha.test' 'http://127.0.0.1:8080/cgi-bin/files.py'
+curl -H 'Host: alpha.test' 'http://127.0.0.1:8080/cgi-bin/download.py?file=index.html'
 ```
 
 ## Linux setup guide (systemd)

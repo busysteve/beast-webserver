@@ -755,6 +755,23 @@ printf 'Created!\n'
 - **Ignored headers:** `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, and `Server` are stripped from CGI output; `Content-Length` is computed automatically (omitted for `204` and `304`, and bodies are omitted for `204`, `205`, and `304`).
 - **Exit status & errors:** The CGI program must exit with status `0`. A non-zero exit code, signal termination, invalid/oversized headers (> 16 KiB), or output exceeding 8 MiB returns `502 Bad Gateway`. Exceeding the 10-second execution timeout returns `504 Gateway Timeout`.
 
+### Bundled Example CGI Scripts (`example/cgi/`)
+
+- `echo.sh` — Echoes request method, site, query string, and `POST` body.
+- `files.py` — Directory file browser with HTML UI (`/` breadcrumbs, sorting via `?sort=name|size|mtime`, subdirectory browsing via `?dir=<rel/path>`, and JSON output via `?format=json`). Links files to `download.py` and hides dotfiles and symlinks escaping `BASE_DIR`.
+- `download.py` — Binary-safe file downloader (`?file=<rel/path>`, optional `&inline=1` for in-browser viewing) with path-traversal/symlink containment, `Content-Disposition`, `X-Content-Type-Options: nosniff`, `HEAD` support, and a clean `413 Payload Too Large` guard under the 8 MiB CGI stdout cap.
+
+Edit `BASE_DIR` near the top of `files.py` and `download.py` to point both scripts at any directory you want to browse and serve (defaults to `../alpha`).
+
+```sh
+# Browse directory (HTML or JSON)
+curl -H 'Host: alpha.test' 'http://127.0.0.1:8080/cgi-bin/files.py'
+curl -H 'Host: alpha.test' 'http://127.0.0.1:8080/cgi-bin/files.py?format=json&sort=size'
+
+# Download a file
+curl -OJ -H 'Host: alpha.test' 'http://127.0.0.1:8080/cgi-bin/download.py?file=index.html'
+```
+
 ---
 
 ## Reverse Proxy
