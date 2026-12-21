@@ -427,12 +427,12 @@ rate_limit 30 60
 
 ### `ip_whitelist FILE`
 
-Path to a separate IP whitelist file. When configured, **only** client IPs matching an entry in this file are allowed; all non-matching IPs receive `403 Forbidden`. Whitelisted IPs also take priority over `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`.
+Path to a separate IP whitelist (exemption) file. Client IPs matching an entry in this file are **never blocked** — they bypass `ip_blacklist`, `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`. Non-matching IPs are **not** blocked by `ip_whitelist`; they proceed normally through the blacklist, offense-tracking, and rate-limit rules.
 
 - **Default:** Disabled
 - Use `-` to explicitly disable.
 - Relative paths resolve relative to the config file directory.
-- File is validated at startup and reloaded every `ip_list_interval` seconds. An empty file fails closed (blocks all non-matching IPs).
+- File is validated at startup and reloaded every `ip_list_interval` seconds. An empty file simply exempts no IPs.
 
 ```text
 # Relative to config directory
@@ -451,7 +451,7 @@ Path to a separate IP blacklist file. Matching client IPs are rejected using `bl
 
 - **Default:** Disabled
 - Use `-` to explicitly disable.
-- Static blacklist entries take precedence over static whitelist entries.
+- Static `ip_whitelist` entries take precedence over `ip_blacklist` (whitelisted IPs are exempt even if they fall within a blacklisted CIDR).
 - Maximum list file size is `16 MiB`.
 
 ```text
@@ -574,8 +574,6 @@ Configures how the server responds to clients blocked by `ip_blacklist` or `auto
 | `400`–`599` | Responds with that plain-text HTTP error status code after reading request headers (e.g. `403`, `404`, `410`, `418`, `429`). |
 | `finger [400-599]` | *(Alias: `ascii`)* Responds with a self-contained `text/html; charset=utf-8` ASCII-art middle finger page using the optional HTTP status code (defaults to `403`). |
 
-Note: Clients rejected solely because they are not in `ip_whitelist` always receive plain-text `403 Forbidden`.
-
 ```text
 # Default plain-text 403 Forbidden
 block_response 403
@@ -611,13 +609,13 @@ subnet_block_response 503
 
 Every incoming HTTP/HTTPS connection is evaluated in this exact order (IPv4-mapped IPv6 addresses such as `::ffff:203.0.113.5` are normalized to IPv4 first):
 
-1. **Static `ip_blacklist`:** If matched → rejected with `block_response`.
-2. **Static `ip_whitelist`:** If configured and *not* matched → rejected with `403 Forbidden`. If matched → **allowed immediately** (bypasses `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`).
+1. **Static `ip_whitelist`:** If configured and matched → **allowed immediately** (exempt from `ip_blacklist`, `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`). Non-matching IPs are not blocked and continue to step 2.
+2. **Static `ip_blacklist`:** If matched → rejected with `block_response`.
 3. **`auto_blacklist`:** If the client IP is currently blocked → rejected with `block_response`.
 4. **`subnet_blacklist` and `subnet_auto_detect`:** If the client IP falls inside any active blocked subnet → rejected with `subnet_block_response` (or `block_response` if omitted).
 5. **Allow:** Connection proceeds to TLS/HTTP handling (and `rate_limit` if configured).
 
-When the selected action for steps 1, 3, or 4 is `close`, the socket is closed immediately on TCP accept.
+When the selected action for steps 2, 3, or 4 is `close`, the socket is closed immediately on TCP accept.
 
 ### IP List File Format
 

@@ -17,8 +17,7 @@ enum class IpDecision {
     allow,
     blacklisted,
     auto_blacklisted,
-    subnet_blacklisted,
-    not_whitelisted
+    subnet_blacklisted
 };
 
 struct AutoBlacklistConfig {

@@ -354,7 +354,7 @@ rate_limit 60 10
 
 #### `ip_whitelist FILE`
 
-Sets the path to a separate IP whitelist file (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to disable). When configured, only client IPs matching an entry in this file are allowed; all other IPs receive `403 Forbidden`.
+Sets the path to a separate IP whitelist (exemption) file (relative to the config file directory unless absolute; quote paths containing spaces; use `-` to disable). Client IPs matching an entry in this file are exempt from blocking (`ip_blacklist`, `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`); non-matching IPs are not blocked by `ip_whitelist` and are evaluated normally against the blacklist and rate-limit rules.
 
 ```text
 ip_whitelist whitelist.txt
@@ -471,7 +471,6 @@ block_response close
 - `close`: Drops the TCP connection immediately in the accept handler before TLS handshakes, HTTP parsing, or connection-slot allocation, logs `status=close`, and increments the bad-hit counter.
 - `400`–`599`: Responds with the configured plain-text HTTP status code after reading request headers.
 - `finger [400-599]` (alias `ascii`): Responds with a self-contained `text/html; charset=utf-8` ASCII-art middle finger page using the optional HTTP status code (defaults to `403`).
-- Clients rejected solely by `ip_whitelist` (not in `ip_blacklist`, `auto_blacklist`, or `subnet_blacklist`) continue to receive `403 Forbidden`.
 
 #### `subnet_block_response close | HTTP_STATUS_CODE | finger [HTTP_STATUS_CODE]`
 
@@ -601,8 +600,8 @@ Example `blacklist.txt`:
 
 ### Evaluation Order and Reloading
 
-- **Static blacklist first:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected using `block_response` (default `403 Forbidden`).
-- **Static whitelist second:** If `ip_whitelist` is configured and the client IP does not match any entry, the request is rejected with `403 Forbidden`. If the client IP matches `ip_whitelist`, it is allowed and takes priority over both `auto_blacklist` and `subnet_blacklist` (whitelisted IPs are exempt from offense tracking and temporary blocks).
+- **Static whitelist first:** If `ip_whitelist` is configured and the client IP matches any entry, it is allowed immediately and exempt from `ip_blacklist`, `auto_blacklist`, `subnet_blacklist`, `subnet_auto_detect`, and `rate_limit`. Non-matching IPs are not blocked by `ip_whitelist` and continue to the blacklist checks below.
+- **Static blacklist second:** If `ip_blacklist` is configured and the client IP matches any entry, the request is rejected using `block_response` (default `403 Forbidden`).
 - **Auto-blacklist third:** If `auto_blacklist` is configured, each non-whitelisted client IP is tracked with its count of routed `4xx`/`5xx` error responses and timestamp of the most recent one:
   - Entries whose last offense is older than `AGE_SECONDS` age off automatically (and are pruned periodically).
   - Once the count reaches `MAX_COUNT`, the client is blocked for `BLOCK_SECONDS` using `block_response` (retries while blocked do not extend the block duration, and a notice is logged).
@@ -907,7 +906,7 @@ Status codes generated directly by `beast-webserver` (in addition to codes retur
 | `201 Created` | File saved by a configured `upload` endpoint (`POST`). |
 | `302 Found` | Default CGI status when `Location` is set without `Status`. |
 | `400 Bad Request` | Malformed HTTP request, missing/duplicate/invalid `Host` header, invalid upload filename, invalid path encoding, `.` / `..` segments, `\`, or `#` in target. |
-| `403 Forbidden` | Client IP matched `ip_blacklist`, was not present in a configured `ip_whitelist`, or was temporarily blocked by `auto_blacklist`, `subnet_blacklist`, or `subnet_auto_detect`. |
+| `403 Forbidden` | Client IP matched `ip_blacklist`, or was temporarily blocked by `auto_blacklist`, `subnet_blacklist`, or `subnet_auto_detect`. |
 | `404 Not Found` | Unknown `Host`, missing static file/directory `index.html`, symlink escaping root, disabled CGI, or missing CGI executable. |
 | `405 Method Not Allowed` | Non-`GET`/`HEAD` request to a static file (`Allow: GET, HEAD`), non-`POST` request to an `upload` endpoint (`Allow: POST`), or `CONNECT` request to a reverse proxy. |
 | `409 Conflict` | `upload` destination path exists as a directory or symlink rather than a regular file. |

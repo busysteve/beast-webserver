@@ -710,16 +710,16 @@ bool IpFilter::is_whitelisted(const net::ip::address& address) const {
 }
 
 IpDecision IpFilter::check(const net::ip::address& address) {
-    if (!whitelist_enabled_ && !blacklist_enabled_ &&
+    if (!blacklist_enabled_ &&
         !auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled)
         return IpDecision::allow;
     auto normalized = normalize_address(address);
     if (whitelist_enabled_ || blacklist_enabled_) {
         std::shared_lock lock(mutex_);
+        if (whitelist_enabled_ && whitelist_.contains(normalized))
+            return IpDecision::allow;
         if (blacklist_enabled_ && blacklist_.contains(normalized))
             return IpDecision::blacklisted;
-        if (whitelist_enabled_)
-            return whitelist_.contains(normalized) ? IpDecision::allow : IpDecision::not_whitelisted;
     }
     if (!auto_config_.enabled && !subnet_config_.enabled && !subnet_auto_config_.enabled)
         return IpDecision::allow;
