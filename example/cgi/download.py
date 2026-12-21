@@ -16,8 +16,17 @@ from pathlib import Path
 # Directory from which files may be downloaded (defaults to ../alpha relative to this script).
 BASE_DIR = (Path(__file__).resolve().parent.parent / "alpha").resolve()
 
-# Stay safely under beast-webserver's 8 MiB CGI stdout cap so oversized files return 413 cleanly.
-MAX_DOWNLOAD_BYTES = 7_500_000
+# Automatically adapt to beast-webserver's cgi_max_output (leaving headroom for CGI headers),
+# or fall back to 7.5 MB when run standalone.
+def _resolve_max_download_bytes() -> int:
+    raw = os.environ.get("BEAST_CGI_MAX_OUTPUT", "")
+    if raw.isdigit():
+        limit = int(raw)
+        return max(0, limit - 4096)
+    return 7_500_000
+
+
+MAX_DOWNLOAD_BYTES = _resolve_max_download_bytes()
 
 
 def write_headers(status: str, headers: list[str]) -> None:

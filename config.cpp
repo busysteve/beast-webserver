@@ -287,6 +287,32 @@ void load_config(Config& config, const fs::path& path) {
                     "Expected max_body_size (1K-100M, e.g. 1M, 10M, 512K)";
                 if (!(fields >> size_str)) throw std::runtime_error(body_msg);
                 config.max_body_size = parse_body_size(size_str, body_msg);
+            } else if (directive == "cgi_max_output") {
+                std::string size_str;
+                constexpr const char* msg =
+                    "Expected cgi_max_output (1K-2G, e.g. 8M, 64M, 2G)";
+                if (!(fields >> size_str)) throw std::runtime_error(msg);
+                config.cgi.max_output_bytes =
+                    parse_byte_size(size_str, 1024ULL, 2ULL * 1024ULL * 1024ULL * 1024ULL, msg);
+            } else if (directive == "cgi_max_header") {
+                std::string size_str;
+                constexpr const char* msg =
+                    "Expected cgi_max_header (1K-1M, e.g. 16K, 64K)";
+                if (!(fields >> size_str)) throw std::runtime_error(msg);
+                config.cgi.max_header_bytes =
+                    parse_byte_size(size_str, 1024ULL, 1024ULL * 1024ULL, msg);
+            } else if (directive == "cgi_timeout") {
+                std::string seconds_str;
+                constexpr const char* msg = "Expected cgi_timeout in seconds (1-3600)";
+                if (!(fields >> seconds_str)) throw std::runtime_error(msg);
+                config.cgi.timeout =
+                    std::chrono::seconds(parse_uint_range(seconds_str, 1, 3600, msg));
+            } else if (directive == "cgi_max_concurrent") {
+                std::string count_str;
+                constexpr const char* msg = "Expected cgi_max_concurrent (1-256)";
+                if (!(fields >> count_str)) throw std::runtime_error(msg);
+                config.cgi.max_concurrent =
+                    static_cast<unsigned>(parse_uint_range(count_str, 1, 256, msg));
             } else if (directive == "proxy_timeout") {
                 std::string seconds_str;
                 if (!(fields >> seconds_str))

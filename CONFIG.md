@@ -23,6 +23,10 @@ beast-webserver /etc/beast-webserver/server.conf
   - [`route`](#route-host-uri_prefix-upstream_url-upstream_ca)
   - [`upload`](#upload-host-uri_prefix-directory-max_size)
   - [`max_body_size`](#max_body_size-size)
+  - [`cgi_max_output`](#cgi_max_output-size)
+  - [`cgi_max_header`](#cgi_max_header-size)
+  - [`cgi_timeout`](#cgi_timeout-seconds)
+  - [`cgi_max_concurrent`](#cgi_max_concurrent-count)
   - [`proxy_timeout`](#proxy_timeout-seconds)
 - [3. Concurrency, Timeouts, and DoS Protection](#3-concurrency-timeouts-and-dos-protection)
   - [`threads`](#threads-count)
@@ -82,6 +86,10 @@ beast-webserver /etc/beast-webserver/server.conf
 | `route HOST PREFIX URL [CA]` | No | *(none)* | Prefix starting with `/`; existing `site`/`proxy` host |
 | `upload HOST PREFIX DIR [MAX_SIZE]` | No | *(none)* | Prefix starting with `/`; existing `site` host & dir; `MAX_SIZE`: `1K`–`100M` or `-` |
 | `max_body_size SIZE` | No | `1M` | `1K`–`100M` (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer = MiB) |
+| `cgi_max_output SIZE` | No | `8M` | `1K`–`2G` (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer = MiB) |
+| `cgi_max_header SIZE` | No | `16K` | `1K`–`1M` (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer = MiB) |
+| `cgi_timeout SECONDS` | No | `10` | `1`–`3600` |
+| `cgi_max_concurrent COUNT` | No | Auto (`clamp(threads*2, 4, 32)`) | `1`–`256` |
 | `proxy_timeout SECONDS` | No | `15` | `1`–`3600` |
 | `threads COUNT` | No | `8` | `1`–`256` |
 | `max_connections COUNT` | No | `128` | `1`–`10000` |
@@ -279,6 +287,54 @@ max_body_size 10M
 
 # Tight 256 KiB limit for small APIs
 max_body_size 256K
+```
+
+### `cgi_max_output SIZE`
+
+Sets the maximum total bytes a CGI script may write to `stdout` (response headers plus body). Also exported to CGI scripts as `BEAST_CGI_MAX_OUTPUT` (used by `example/cgi/download.py` to size its download cap automatically).
+
+- **Default:** `8M` (`8 MiB`)
+- **Range:** `1K`–`2G` (supports `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`; plain integer defaults to MiB)
+- Exceeding this limit terminates the CGI process group and returns `502 Bad Gateway`.
+
+```text
+# Allow up to 64 MiB CGI responses (e.g. larger downloads via download.py)
+cgi_max_output 64M
+```
+
+### `cgi_max_header SIZE`
+
+Sets the maximum size of the CGI response header block (before the blank line separating headers and body).
+
+- **Default:** `16K` (`16 KiB`)
+- **Range:** `1K`–`1M`
+- Exceeding this limit returns `502 Bad Gateway`.
+
+```text
+cgi_max_header 64K
+```
+
+### `cgi_timeout SECONDS`
+
+Sets the maximum execution time for a CGI script before its process group is terminated with `SIGKILL` and `504 Gateway Timeout` is returned.
+
+- **Default:** `10` seconds
+- **Range:** `1`–`3600` seconds
+
+```text
+# Allow long-running report generation scripts up to 60 seconds
+cgi_timeout 60
+```
+
+### `cgi_max_concurrent COUNT`
+
+Sets the maximum number of simultaneous CGI executions allowed across the server. Requests arriving when all CGI slots are busy receive `503 Service Unavailable`.
+
+- **Default:** Automatic (`clamp(threads * 2, 4, 32)`)
+- **Range:** `1`–`256`
+
+```text
+cgi_max_concurrent 16
 ```
 
 ### `proxy_timeout SECONDS`

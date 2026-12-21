@@ -272,6 +272,38 @@ Sets the default maximum HTTP request body size for `POST` (and other body-beari
 max_body_size 10M
 ```
 
+#### `cgi_max_output SIZE`
+
+Sets the maximum total bytes a CGI script may write to `stdout` (default: `8M`, allowed range: `1K`–`2G`). Exported to CGI processes as `BEAST_CGI_MAX_OUTPUT`. Exceeding the limit returns `502 Bad Gateway`.
+
+```text
+cgi_max_output 64M
+```
+
+#### `cgi_max_header SIZE`
+
+Sets the maximum CGI response header block size (default: `16K`, allowed range: `1K`–`1M`).
+
+```text
+cgi_max_header 64K
+```
+
+#### `cgi_timeout SECONDS`
+
+Sets the CGI execution timeout in seconds (default: `10`, allowed range: `1`–`3600`). Exceeding the timeout kills the CGI process group and returns `504 Gateway Timeout`.
+
+```text
+cgi_timeout 30
+```
+
+#### `cgi_max_concurrent COUNT`
+
+Sets the maximum number of simultaneous CGI script executions (default: automatic `clamp(threads * 2, 4, 32)`, allowed range: `1`–`256`). Excess concurrent CGI requests return `503 Service Unavailable`.
+
+```text
+cgi_max_concurrent 16
+```
+
 #### `proxy_timeout SECONDS`
 
 Sets the upstream deadline in seconds for all `proxy` and `route` requests (default: `15`, allowed range: `1`–`3600`). Useful for slow backends such as LLM inference endpoints.
@@ -722,6 +754,7 @@ The server starts CGI processes with a clean environment (the server's own envir
 | `CONTENT_LENGTH` | Byte length of the request body (`0` if empty) |
 | `CONTENT_TYPE` | Value of the request `Content-Type` header (empty if absent) |
 | `HTTP_HOST` | Value of the request `Host` header |
+| `BEAST_CGI_MAX_OUTPUT` | Configured `cgi_max_output` byte limit (default `8388608`) |
 | `HTTPS` | `on` (set **only** for HTTPS requests) |
 | `HTTP_ACCEPT` | Value of `Accept` header (set only if present) |
 | `HTTP_ACCEPT_ENCODING` | Value of `Accept-Encoding` header (set only if present) |
@@ -753,7 +786,7 @@ printf 'Created!\n'
 - **`Location` header:** If `Location` is emitted without `Status`, the response status defaults to `302 Found`. Otherwise the default status is `200 OK`.
 - **Repeated headers:** Multiple headers with the same name (e.g., `Set-Cookie`) are preserved.
 - **Ignored headers:** `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Proxy-Connection`, `Proxy-Authenticate`, `Proxy-Authorization`, and `Server` are stripped from CGI output; `Content-Length` is computed automatically (omitted for `204` and `304`, and bodies are omitted for `204`, `205`, and `304`).
-- **Exit status & errors:** The CGI program must exit with status `0`. A non-zero exit code, signal termination, invalid/oversized headers (> 16 KiB), or output exceeding 8 MiB returns `502 Bad Gateway`. Exceeding the 10-second execution timeout returns `504 Gateway Timeout`.
+- **Exit status & errors:** The CGI program must exit with status `0`. A non-zero exit code, signal termination, invalid/oversized headers (> `cgi_max_header`, default `16 KiB`), or output exceeding `cgi_max_output` (default `8 MiB`) returns `502 Bad Gateway`. Exceeding `cgi_timeout` (default `10s`) returns `504 Gateway Timeout`.
 
 ### Bundled Example CGI Scripts (`example/cgi/`)
 
@@ -908,9 +941,10 @@ These values are compiled into the server and are not currently configurable at 
 | TLS shutdown timeout (client & upstream) | `2 s` |
 | Auto-blacklist / rate-limit map memory cap | `65,536` entries each (with expiration pruning & eviction) |
 | IP list file size cap | `16 MiB` |
-| CGI execution timeout | `10 s` |
-| CGI stdout total limit | `8 MiB` |
-| CGI response header block limit | `16 KiB` |
+| CGI execution timeout | `10 s` default (configurable via `cgi_timeout`, `1`–`3600 s`) |
+| CGI stdout total limit | `8 MiB` default (configurable via `cgi_max_output`, `1K`–`2G`) |
+| CGI response header block limit | `16 KiB` default (configurable via `cgi_max_header`, `1K`–`1M`) |
+| CGI max concurrent executions | `clamp(threads * 2, 4, 32)` default (configurable via `cgi_max_concurrent`, `1`–`256`) |
 | Reverse proxy total upstream timeout | `15 s` default (configurable via `proxy_timeout`, `1`–`3600 s`) |
 | WebSocket proxy idle timeout | `max(proxy_timeout, 300 s)` |
 | Reverse proxy upstream response header limit | `64 KiB` |

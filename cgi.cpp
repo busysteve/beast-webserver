@@ -106,7 +106,8 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
         "SERVER_PORT=" + cgi.server_port, "REMOTE_ADDR=" + cgi.remote_address,
         "CONTENT_LENGTH=" + std::to_string(req.body().size()),
         "CONTENT_TYPE=" + std::string(req[http::field::content_type]),
-        "HTTP_HOST=" + std::string(req[http::field::host])
+        "HTTP_HOST=" + std::string(req[http::field::host]),
+        "BEAST_CGI_MAX_OUTPUT=" + std::to_string(cgi.max_output_bytes)
     };
     if (cgi.tls) env.emplace_back("HTTPS=on");
     for (const auto& [name, field] : std::array{
@@ -216,7 +217,7 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
     dup_input_fd = -1;
     output.close_writer();
 
-    const auto deadline = Clock::now() + 10s;
+    const auto deadline = Clock::now() + cgi.timeout;
     std::string result;
     std::array<char, 8192> buffer;
     for (;;) {
@@ -232,7 +233,7 @@ std::string capture(const CgiRequest& cgi, const http::request<http::string_body
         if (size < 0 && errno == EINTR) continue;
         if (size < 0) check(errno);
         result.append(buffer.data(), static_cast<std::size_t>(size));
-        if (result.size() > 8 * 1024 * 1024)
+        if (static_cast<std::uint64_t>(result.size()) > cgi.max_output_bytes)
             throw std::runtime_error("CGI output limit exceeded");
     }
     child.wait(deadline);
@@ -244,7 +245,8 @@ bool header_token(char c) {
            (c >= '0' && c <= '9') || std::string_view("!#$%&'*+-.^`_|~").find(c) != std::string_view::npos;
 }
 
-http::response<http::string_body> parse_output(const std::string& output, unsigned version) {
+http::response<http::string_body> parse_output(
+    std::string output, unsigned version, std::uint64_t max_header_bytes) {
     auto header_end = output.find("\n\n");
     std::size_t delimiter_size = 2;
     auto crlf_end = output.find("\r\n\r\n");
@@ -252,7 +254,8 @@ http::response<http::string_body> parse_output(const std::string& output, unsign
         header_end = crlf_end;
         delimiter_size = 4;
     }
-    if (header_end == output.npos || header_end > 16 * 1024 ||
+    if (header_end == output.npos ||
+        static_cast<std::uint64_t>(header_end) > max_header_bytes ||
         header_end + delimiter_size > output.size())
         throw std::runtime_error("Invalid CGI headers");
 
@@ -297,8 +300,10 @@ http::response<http::string_body> parse_output(const std::string& output, unsign
     }
     if (!has_status && response.count(http::field::location))
         response.result(http::status::found);
-    if (response.result_int() != 204 && response.result_int() != 205 && response.result_int() != 304)
-        response.body() = output.substr(header_end + delimiter_size);
+    if (response.result_int() != 204 && response.result_int() != 205 && response.result_int() != 304) {
+        output.erase(0, header_end + delimiter_size);
+        response.body() = std::move(output);
+    }
     if (response.result_int() != 204 && response.result_int() != 304)
         response.prepare_payload();
     return response;
@@ -309,7 +314,7 @@ http::response<http::string_body> run_cgi(
     const CgiRequest& cgi, const http::request<http::string_body>& request) {
     http::status error;
     try {
-        return parse_output(capture(cgi, request), request.version());
+        return parse_output(capture(cgi, request), request.version(), cgi.max_header_bytes);
     } catch (const Timeout&) {
         error = http::status::gateway_timeout;
     } catch (const std::exception&) {

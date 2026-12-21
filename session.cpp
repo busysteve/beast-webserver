@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 namespace net = boost::asio;
@@ -118,7 +119,8 @@ net::awaitable<Response> route(
         auto cgi_req = std::make_shared<CgiRequest>(CgiRequest{
             file, std::string(target.substr(0, query_start)), std::move(query),
             host, connection.server_port, connection.remote_address,
-            !connection.tls_name.empty()});
+            !connection.tls_name.empty(),
+            config.cgi.max_output_bytes, config.cgi.max_header_bytes, config.cgi.timeout});
         auto req_copy = std::make_shared<Request>(request);
         co_return co_await net::co_spawn(
             cgi_runner.pool.get_executor(),
@@ -168,7 +170,13 @@ net::awaitable<void> send(Stream& stream, http::response<Body>& response,
                           ServerMetrics* metrics = nullptr, bool log = true) {
     response.set(http::field::server, "beast-webserver");
     response.keep_alive(false);
-    beast::get_lowest_layer(stream).expires_after(15s);
+    auto write_timeout = 15s;
+    if constexpr (std::is_same_v<Body, http::string_body>) {
+        // Allow proportional write time for large CGI/proxy responses while keeping 15s for normal replies.
+        auto extra_s = static_cast<long long>(response.body().size() / (128ULL * 1024ULL));
+        write_timeout = std::chrono::seconds(std::clamp(15LL + extra_s, 15LL, 3600LL));
+    }
+    beast::get_lowest_layer(stream).expires_after(write_timeout);
     if (request.method() == http::verb::head) {
         http::response_serializer<Body> serializer{response};
         co_await http::async_write_header(stream, serializer, net::use_awaitable);

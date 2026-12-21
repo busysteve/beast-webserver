@@ -172,7 +172,7 @@ class Server {
 public:
     explicit Server(const Config& config)
         : config_(config),
-          cgi_runner_(config.dos.threads),
+          cgi_runner_(config.dos.threads, config.cgi.max_concurrent),
           work_context_(static_cast<int>(config.dos.threads)) {
         Logger::instance().configure(config_.log);
         ip_filter_.configure(config_.ip_whitelist, config_.ip_blacklist);

@@ -19,9 +19,13 @@ struct CgiRunner {
     unsigned active = 0;
     unsigned limit;
 
-    explicit CgiRunner(unsigned threads)
-        : pool(std::max(1u, std::min(threads, 16u))),
-          limit(std::max(4u, std::min(threads * 2, 32u))) {}
+    CgiRunner(unsigned threads, unsigned max_concurrent = 0)
+        : pool(max_concurrent > 0
+                   ? std::max(1u, std::min(max_concurrent, 32u))
+                   : std::max(1u, std::min(threads, 16u))),
+          limit(max_concurrent > 0
+                    ? max_concurrent
+                    : std::max(4u, std::min(threads * 2, 32u))) {}
 
     std::shared_ptr<CgiRunner> try_acquire() {
         std::lock_guard lock(mutex);

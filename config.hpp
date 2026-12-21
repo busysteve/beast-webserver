@@ -46,6 +46,13 @@ struct BlockAction {
     unsigned status = 403;
 };
 
+struct CgiConfig {
+    std::uint64_t max_output_bytes = 8ULL * 1024ULL * 1024ULL;
+    std::uint64_t max_header_bytes = 16ULL * 1024ULL;
+    std::chrono::seconds timeout{10};
+    unsigned max_concurrent = 0; // 0 = auto (clamp(threads * 2, 4, 32))
+};
+
 struct Config {
     std::map<std::string, Site, std::less<>> sites;
     std::vector<std::pair<boost::asio::ip::tcp::endpoint, bool>> listeners;
@@ -54,6 +61,7 @@ struct Config {
     std::chrono::seconds proxy_timeout{15};
     std::uint64_t max_body_size = 1024ULL * 1024ULL;
     std::uint64_t max_allowed_body_size = 1024ULL * 1024ULL;
+    CgiConfig cgi;
     std::filesystem::path ip_whitelist;
     std::filesystem::path ip_blacklist;
     std::chrono::seconds ip_list_interval{60};
